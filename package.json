@@ -4,14 +4,14 @@
   "version": "0.7.18",
   "description": "管理 Codex 的 OpenAI 账号和第三方 Responses API 服务。",
   "author": "Codex Tools contributors",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kageumi/codex-tools.git"
+    "url": "git+https://github.com/x1aomu2/codex-tools.git"
   },
-  "homepage": "https://github.com/kageumi/codex-tools#readme",
+  "homepage": "https://github.com/x1aomu2/codex-tools#readme",
   "bugs": {
-    "url": "https://github.com/kageumi/codex-tools/issues"
+    "url": "https://github.com/x1aomu2/codex-tools/issues"
   },
   "engines": {
     "bun": ">=1.4"

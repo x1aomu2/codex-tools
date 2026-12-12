@@ -2,9 +2,9 @@
 name = "codex-tools"
 version = "0.7.18"
 edition = "2024"
-license = "MIT"
+license-file = "../LICENSE"
 description = "OpenAI Responses provider manager and session repair tool for Codex"
-repository = "https://github.com/kageumi/codex-tools"
+repository = "https://github.com/x1aomu2/codex-tools"
 rust-version = "1.85"
 
 [lib]
