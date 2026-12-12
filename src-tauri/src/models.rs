@@ -1159,12 +1159,40 @@ pub struct UsageWarning {
     pub message: String,
 }
 
+/// Subscription allowance and purchased credits have different units. Neither
+/// is an API dollar charge nor a record of a debit on the account.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUsageRow {
+    pub key: String,
+    pub account_id: String,
+    pub local_account_id: Option<String>,
+    pub source_name: String,
+    pub model: String,
+    pub requested_tier: Option<String>,
+    pub actual_tier: Option<String>,
+    pub speed: String,
+    pub plan_type: Option<String>,
+    pub tokens: TokenBreakdown,
+    pub requests: u64,
+    /// API reference price already included in the usage totals, independent of the plan.
+    pub estimated_cost_microusd: Option<u64>,
+    pub partial_cost: bool,
+    pub included_multiplier_tenths: Option<u32>,
+    pub credit_multiplier_tenths: Option<u32>,
+    pub estimated_microcredits: Option<u64>,
+    pub rule_version: Option<String>,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageOverview {
     pub range: UsageRange,
     pub totals: UsageTotals,
     pub rows: Vec<UsageRow>,
+    pub subscription_rows: Vec<SubscriptionUsageRow>,
+    pub subscription_pricing_warning: Option<String>,
     pub models: Vec<String>,
     pub last_refreshed_at_ms: Option<i64>,
     pub collection_started_at_ms: Option<i64>,
@@ -1198,6 +1226,8 @@ pub struct UsageTrendPoint {
 #[serde(rename_all = "camelCase")]
 pub struct OfficialPricingCatalogView {
     pub usage_repriced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_refresh_error: Option<String>,
     pub status: String,
     pub source_url: String,
     pub version: Option<i64>,

@@ -31,7 +31,11 @@ use std::{
 };
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 9;
+mod subscription;
+#[cfg(test)]
+mod subscription_tests;
+
+const SCHEMA_VERSION: i64 = 10;
 const OFFICIAL_IDENTITY_PROVIDER_ID: &str = "__official__";
 const MISSING_IDENTITY_PROVIDER_ID: &str = "__missing_provider__";
 const MAX_ROLLOUT_BYTES: u64 = 256 * 1024 * 1024;
@@ -54,8 +58,8 @@ const UPSERT_USAGE_CURSOR_SQL: &str = r#"
         rollout_id, last_path, byte_offset, next_event_ordinal,
         last_model, last_model_provider, usage_boundary_passed,
         usage_boundary_state, subagent_boundary_mode,
-        file_length, file_modified_at_ms, prefix_sha256, updated_at_ms, last_cumulative_usage
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        file_length, file_modified_at_ms, prefix_sha256, updated_at_ms, last_cumulative_usage, speed_state
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
     ON CONFLICT(rollout_id) DO UPDATE SET
       last_path = excluded.last_path,
       byte_offset = excluded.byte_offset,
@@ -69,7 +73,8 @@ const UPSERT_USAGE_CURSOR_SQL: &str = r#"
       file_modified_at_ms = excluded.file_modified_at_ms,
       prefix_sha256 = excluded.prefix_sha256,
       updated_at_ms = excluded.updated_at_ms,
-      last_cumulative_usage = excluded.last_cumulative_usage
+      last_cumulative_usage = excluded.last_cumulative_usage,
+      speed_state = excluded.speed_state
 "#;
 
 struct BoundedLine {
@@ -140,6 +145,7 @@ struct UsageScanContext<'a> {
     activations: &'a [ActivationSnapshot],
     pricing_rules: &'a [PricingRuleRecord],
     official_catalog: Option<&'a OfficialPricingCatalog>,
+    subscription_catalogs: &'a [crate::subscription_pricing::Catalog],
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +183,7 @@ struct StoredCursor {
     file_modified_at_ms: Option<i64>,
     prefix_sha256: Option<String>,
     last_cumulative_usage: Option<crate::usage_log::TokenUsage>,
+    speed: Option<crate::usage_log::SpeedState>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +230,7 @@ struct ActivationSnapshot {
     #[allow(dead_code)]
     model_provider: Option<String>,
     display_name_snapshot: String,
+    auth_source: Option<String>,
 }
 
 enum ActivationResolution {
@@ -355,6 +363,11 @@ impl UsageLedger {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| AppError::Internal(format!("开始保存本机用量事务失败：{error}")))?;
         let activations = load_activations(&transaction)?;
+        let subscription_catalogs = if activations.iter().any(subscription::official_login) {
+            subscription::catalogs(&transaction)?
+        } else {
+            Vec::new()
+        };
         let official_catalog = load_official_catalog(&transaction)?;
         let pricing_rules = load_pricing_rule_records(&transaction)?;
         let mut pending = pending_parser_upgrades(&transaction, &paths)?;
@@ -365,6 +378,7 @@ impl UsageLedger {
             activations: &activations,
             pricing_rules: &pricing_rules,
             official_catalog: official_catalog.as_ref(),
+            subscription_catalogs: &subscription_catalogs,
         };
         for path in paths {
             result.files_scanned += 1;
@@ -498,7 +512,10 @@ impl UsageLedger {
 
     pub(crate) fn query(&self, query: UsageQuery) -> Result<UsageOverview, AppError> {
         query.range.validate()?;
-        let connection = self.open_read_connection().map_err(AppError::from)?;
+        // WAL writers can commit during a refresh. Totals, tier rows and
+        // timestamps must all describe one consistent ledger snapshot.
+        let mut db = self.open_read_connection()?;
+        let connection = db.transaction().map_err(anyhow::Error::from)?;
 
         let collection_epoch = read_collection_epoch(&connection)?;
         let effective_start = collection_epoch
@@ -566,7 +583,16 @@ impl UsageLedger {
             })
             .collect();
 
+        let subscription_rows =
+            subscription::rows(&connection, effective_start, query.range.end_at_ms)?;
+        let subscription_pricing_warning = if subscription_rows.is_empty() {
+            None
+        } else {
+            read_metadata(&connection, subscription::WARNING_KEY)?
+        };
         Ok(UsageOverview {
+            subscription_rows,
+            subscription_pricing_warning,
             range: query.range,
             totals,
             rows,
@@ -904,7 +930,7 @@ impl UsageLedger {
         let duplicate = connection
             .query_row(
                 "SELECT source_kind, provider_id, account_id, model_provider,
-                        display_name_snapshot
+                        display_name_snapshot, auth_source
                  FROM activation_history
                  WHERE status = 'confirmed'
                  ORDER BY effective_at_ms DESC, created_at_ms DESC
@@ -917,18 +943,20 @@ impl UsageLedger {
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| AppError::Internal(format!("检查账号激活记录失败：{error}")))?;
         let duplicate = duplicate.is_some_and(
-            |(source_kind, provider_id, account_id, model_provider, display_name)| {
+            |(source_kind, provider_id, account_id, model_provider, display_name, auth_source)| {
                 source_kind == source_kind_text(activation.source_kind)
                     && provider_id == activation.provider_id
                     && account_id == activation.account_id
                     && model_provider == activation.model_provider
                     && display_name == activation.display_name_snapshot.trim()
+                    && auth_source == activation.auth_source
             },
         );
         if duplicate {
@@ -1165,6 +1193,9 @@ impl UsageLedger {
             range.end_at_ms,
             catalog.as_ref(),
         )?;
+        let catalogs = subscription::catalogs(&transaction)?;
+        subscription::reprice(&transaction, effective_start, range.end_at_ms, &catalogs)
+            .map_err(anyhow::Error::from)?;
         transaction.commit().map_err(anyhow::Error::from)?;
         Ok(result)
     }
@@ -1448,7 +1479,7 @@ fn initialize_schema(connection: &Connection) -> anyhow::Result<()> {
               PRAGMA user_version = 9;
              COMMIT;",
         )?;
-        return Ok(());
+        return subscription::migrate(connection, false);
     }
     // 旧版数据库（v1–v3）按序迁移到 v4，保留用户已有的用量历史与定价规则，
     // 而不是让用户删除数据库重新采集。
@@ -1671,6 +1702,9 @@ fn initialize_schema(connection: &Connection) -> anyhow::Result<()> {
         };
         connection.execute_batch(migration)?;
     }
+    if version < 10 {
+        subscription::migrate(connection, true)?;
+    }
     // 只有目标表与列已存在时才补建索引。CREATE INDEX IF NOT EXISTS 在表或列
     // 不存在时仍会报错，极简旧版夹具/降级库可能缺表或缺列。
     let usage_events_exists: bool = connection.query_row(
@@ -1879,6 +1913,7 @@ fn initialize_collection_epoch(
                     now_utc_ms,
                     serde_json::to_string(&replayed_state.last_cumulative_usage)
                         .map_err(|error| AppError::Internal(error.to_string()))?,
+                    serde_json::to_string(&replayed_state.speed).map_err(anyhow::Error::from)?,
                 ],
             )
             .map_err(|error| AppError::Internal(format!("保存本机用量文件游标失败：{error}")))?;
@@ -1976,9 +2011,7 @@ fn refresh_file(
     let UsageScanContext {
         now_utc_ms,
         collection_epoch,
-        activations,
-        pricing_rules,
-        official_catalog,
+        ..
     } = context;
     let metadata = fs::metadata(path).map_err(|error| format!("无法读取会话文件：{error}"))?;
     if metadata.len() > MAX_ROLLOUT_BYTES {
@@ -2045,7 +2078,11 @@ fn refresh_file(
             None => false,
         };
     }
+    // v9 cursors have no speed context. Replay their original events without
+    // deleting or repricing any previously recorded API usage.
+    let enrich_speed = cursor.as_ref().is_some_and(|cursor| cursor.speed.is_none());
     if !rebuild_rollout
+        && !enrich_speed
         && cursor.as_ref().is_some_and(|cursor| {
             cursor.last_path == path.display().to_string()
                 && cursor.file_length == metadata.len()
@@ -2063,23 +2100,31 @@ fn refresh_file(
         });
     }
     let (offset, mut state) = match cursor {
-        Some(cursor) if !rebuild_rollout && cursor.byte_offset <= metadata.len() => (
-            cursor.byte_offset,
-            ParserState {
-                rollout_id: Some(rollout_id.clone()),
-                model_provider: cursor.last_model_provider,
-                model: cursor.last_model,
-                next_event_ordinal: cursor.next_event_ordinal,
-                usage_boundary: if discovered.is_subagent {
-                    usage_boundary_from_cursor(cursor.usage_boundary, cursor.usage_boundary_passed)
-                } else {
-                    UsageBoundaryState::Regular
+        Some(cursor)
+            if !rebuild_rollout && !enrich_speed && cursor.byte_offset <= metadata.len() =>
+        {
+            (
+                cursor.byte_offset,
+                ParserState {
+                    rollout_id: Some(rollout_id.clone()),
+                    model_provider: cursor.last_model_provider,
+                    model: cursor.last_model,
+                    next_event_ordinal: cursor.next_event_ordinal,
+                    usage_boundary: if discovered.is_subagent {
+                        usage_boundary_from_cursor(
+                            cursor.usage_boundary,
+                            cursor.usage_boundary_passed,
+                        )
+                    } else {
+                        UsageBoundaryState::Regular
+                    },
+                    boundary_marker_required: discovered.boundary_marker_required,
+                    last_cumulative_usage: cursor.last_cumulative_usage,
+                    speed: cursor.speed.unwrap_or_default(),
+                    parent_rollout_id: discovered.parent_rollout_id.clone(),
                 },
-                boundary_marker_required: discovered.boundary_marker_required,
-                last_cumulative_usage: cursor.last_cumulative_usage,
-                parent_rollout_id: discovered.parent_rollout_id.clone(),
-            },
-        ),
+            )
+        }
         _ => {
             prefix_hasher = Sha256::new();
             (0, initial_parser_state(&discovered))
@@ -2165,19 +2210,14 @@ fn refresh_file(
     }
     let mut events_added = 0;
     for event in events {
-        if event.occurred_at_ms < collection_epoch {
+        if event.occurred_at_ms < collection_epoch
+            || (enrich_speed
+                && event.occurred_at_ms < now_utc_ms.saturating_sub(USAGE_RETENTION_MS))
+        {
             events_skipped += 1;
             continue;
         }
-        if insert_event(
-            &savepoint,
-            &rollout_id,
-            &event,
-            now_utc_ms,
-            activations,
-            pricing_rules,
-            official_catalog,
-        )? {
+        if insert_event(&savepoint, &rollout_id, &event, context, enrich_speed)? {
             events_added += 1;
         }
     }
@@ -2200,6 +2240,8 @@ fn refresh_file(
             now_utc_ms,
             serde_json::to_string(&state.last_cumulative_usage)
                 .map_err(|error| format!("保存累计 Token 基线失败：{error}"))?,
+            serde_json::to_string(&state.speed)
+                .map_err(|error| format!("保存订阅速度状态失败：{error}"))?,
         ],
     )?;
     savepoint.commit()?;
@@ -2271,6 +2313,7 @@ fn initial_parser_state(discovered: &DiscoveredRollout) -> ParserState {
         },
         boundary_marker_required: discovered.boundary_marker_required,
         last_cumulative_usage: None,
+        speed: Default::default(),
         parent_rollout_id: discovered.parent_rollout_id.clone(),
     }
 }
@@ -2431,6 +2474,11 @@ fn discover_rollout(path: &Path) -> Result<Option<DiscoveredRollout>, String> {
     };
     for line in lines {
         let _ = parse_line(&line, &mut state);
+        // Later settings in the look-ahead buffer are not the initial
+        // provider. The actual scan applies them in stream order.
+        if state.rollout_id.is_some() {
+            break;
+        }
     }
     let Some(rollout_id) = state.rollout_id else {
         return Ok(None);
@@ -2458,7 +2506,7 @@ fn load_cursor(connection: &Connection, rollout_id: &str) -> Result<Option<Store
         .query_row(
             "SELECT last_path, byte_offset, next_event_ordinal, last_model,
                     last_model_provider, usage_boundary_passed, usage_boundary_state,
-                    subagent_boundary_mode, file_length, file_modified_at_ms, prefix_sha256, last_cumulative_usage
+                    subagent_boundary_mode, file_length, file_modified_at_ms, prefix_sha256, last_cumulative_usage, speed_state
              FROM usage_cursors WHERE rollout_id = ?1",
             params![rollout_id],
             |row| {
@@ -2480,6 +2528,10 @@ fn load_cursor(connection: &Connection, rollout_id: &str) -> Result<Option<Store
                         .map(|value| serde_json::from_str(&value).map_err(|error|
                             rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error))))
                         .transpose()?.flatten(),
+                    speed: row.get::<_, Option<String>>(12)?
+                        .map(|value| serde_json::from_str(&value).map_err(|error|
+                            rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(error))))
+                        .transpose()?,
                 })
             },
         )
@@ -2501,6 +2553,9 @@ fn unchanged_cursor_matches(
                AND file_length = ?2
                AND file_modified_at_ms IS ?3
                AND prefix_sha256 IS NOT NULL
+               AND (speed_state IS NOT NULL OR NOT EXISTS (
+                     SELECT 1 FROM usage_events e JOIN subscription_usage s USING (event_id)
+                     WHERE e.rollout_id=usage_cursors.rollout_id))
              LIMIT 1",
             params![path.display().to_string(), file_length, modified_at_ms],
             |_| Ok(true),
@@ -2513,10 +2568,10 @@ fn unchanged_cursor_matches(
 fn load_activations(connection: &Connection) -> anyhow::Result<Vec<ActivationSnapshot>> {
     let mut statement = connection.prepare(
         "SELECT effective_at_ms, source_kind, provider_id, account_id,
-                model_provider, display_name_snapshot
+                model_provider, display_name_snapshot, auth_source
          FROM activation_history
          WHERE status = 'confirmed'
-         ORDER BY effective_at_ms ASC, created_at_ms ASC",
+         ORDER BY effective_at_ms ASC, created_at_ms ASC, rowid ASC",
     )?;
     let rows = statement.query_map([], |row| {
         Ok(ActivationSnapshot {
@@ -2526,6 +2581,7 @@ fn load_activations(connection: &Connection) -> anyhow::Result<Vec<ActivationSna
             account_id: row.get(3)?,
             model_provider: row.get(4)?,
             display_name_snapshot: row.get(5)?,
+            auth_source: row.get(6)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2841,11 +2897,17 @@ fn insert_event(
     connection: &rusqlite::Connection,
     rollout_id: &str,
     event: &ParsedUsageEvent,
-    created_at_ms: i64,
-    activations: &[ActivationSnapshot],
-    pricing_rules: &[PricingRuleRecord],
-    official_catalog: Option<&OfficialPricingCatalog>,
+    context: UsageScanContext<'_>,
+    enrich_speed: bool,
 ) -> Result<bool, FileRefreshError> {
+    let UsageScanContext {
+        now_utc_ms: created_at_ms,
+        activations,
+        pricing_rules,
+        official_catalog,
+        subscription_catalogs,
+        ..
+    } = context;
     let event_id = event_id(rollout_id, event);
     let usage_quality = match (event.quality, event.model_provider.is_none()) {
         (crate::usage_log::UsageQuality::Complete, true) => "compatible_fallback",
@@ -2989,6 +3051,27 @@ fn insert_event(
             created_at_ms,
         ],
     )?;
+    if affected > 0 || enrich_speed {
+        match &attribution {
+            AttributionOutcome::Confirmed(login)
+                if subscription::official_login(login)
+                    && subscription::compatible_provider(event.model_provider.as_deref())
+                    && event
+                        .combined_since_ms
+                        .is_none_or(|start| start >= login.effective_at_ms) =>
+            {
+                subscription::record(connection, &event_id, login, event, subscription_catalogs)?;
+            }
+            _ if enrich_speed && affected == 0 => {
+                // A migrated placeholder must not outlive contrary log evidence.
+                connection.execute(
+                    "DELETE FROM subscription_usage WHERE event_id=?1",
+                    [&event_id],
+                )?;
+            }
+            _ => {}
+        }
+    }
     Ok(affected > 0)
 }
 
@@ -4531,8 +4614,14 @@ mod tests {
             account_id: Some("account-1".into()),
             model_provider: Some("custom".into()),
             display_name_snapshot: "API 服务 · Key".into(),
+            auth_source: Some("api_key".into()),
         };
         let event = ParsedUsageEvent {
+            requested_tier: None,
+            combined_since_ms: None,
+            actual_tier: None,
+            plan_type: None,
+            free_review: false,
             ordinal: 0,
             occurred_at_ms: 200,
             model: "gpt-5.6-luna".into(),
@@ -4568,8 +4657,14 @@ mod tests {
             account_id: Some("official-account".into()),
             model_provider: Some("openai".into()),
             display_name_snapshot: "官方账号".into(),
+            auth_source: Some("openai_oauth".into()),
         };
         let event = ParsedUsageEvent {
+            requested_tier: None,
+            combined_since_ms: None,
+            actual_tier: None,
+            plan_type: None,
+            free_review: false,
             ordinal: 0,
             occurred_at_ms: 200,
             model: "gpt-5.6-luna".into(),

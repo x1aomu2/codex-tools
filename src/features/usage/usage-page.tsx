@@ -45,7 +45,6 @@ import {
 } from "@/components/ui/chart"
 import {
   Empty,
-  EmptyDescription,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
@@ -92,7 +91,12 @@ import type {
 } from "@/types"
 
 import { PricingEditor } from "./pricing-editor-dialog"
-import { billingModeLabel, pricingSourceLabel, pricingSummary } from "./pricing"
+import {
+  billingModeLabel,
+  pricingSourceLabel,
+  pricingSummary,
+  usagePrice,
+} from "./pricing"
 import { UsageDetail } from "./usage-detail-sheet"
 
 let automaticOfficialPricingSync: Promise<OfficialPricingCatalog> | undefined
@@ -188,6 +192,8 @@ export function UsagePage({
     { requestGate: overviewRequestGate },
     refreshRevision
   )
+  const subscriptions = overview?.subscriptionRows
+  const hasSubscriptions = Boolean(subscriptions?.length)
 
   useEffect(() => {
     clearOverview()
@@ -244,7 +250,19 @@ export function UsagePage({
       const catalog = await refreshOfficialPricingOnce()
       if (!mounted.current) return undefined
       setOfficialCatalog(catalog)
-      toast.add({ title: "官方价格已同步", type: "success" })
+      setOfficialPricingError(catalog.apiRefreshError ?? undefined)
+      if (catalog.apiRefreshError) {
+        toast.add({
+          title: "官方 API 价格同步失败",
+          description: catalog.apiRefreshError,
+          type: "error",
+        })
+      } else {
+        toast.add({
+          title: hasSubscriptions ? "官方 API 价格已同步" : "官方价格已同步",
+          type: "success",
+        })
+      }
       if (officialPricingCatalogChanged(officialCatalog, catalog)) {
         try {
           await reloadOverview(activeQuery.current)
@@ -271,7 +289,7 @@ export function UsagePage({
     } finally {
       if (mounted.current) setSyncing(false)
     }
-  }, [officialCatalog, reloadOverview])
+  }, [hasSubscriptions, officialCatalog, reloadOverview])
 
   useEffect(() => {
     let cancelled = false
@@ -291,7 +309,7 @@ export function UsagePage({
         const catalog = await refreshOfficialPricingOnce()
         if (cancelled) return
         setOfficialCatalog(catalog)
-        setOfficialPricingError(undefined)
+        setOfficialPricingError(catalog.apiRefreshError ?? undefined)
         if (officialPricingCatalogChanged(cachedCatalog, catalog)) {
           try {
             await reloadOverview(activeQuery.current)
@@ -432,6 +450,12 @@ export function UsagePage({
       </div>
     )
 
+  const incompletePrice =
+    overview.totals.unpricedTokens > 0 || overview.totals.partialTokens > 0
+  const missingPrice =
+    incompletePrice &&
+    overview.rows.every((row) => row.estimatedCostMicrousd == null)
+
   return (
     <div className="flex min-h-full flex-col gap-3 px-3 pt-1 pb-3">
       {overviewError && (
@@ -553,8 +577,18 @@ export function UsagePage({
               value={formatPercent(cacheHitRate(overview.totals.tokens))}
             />
             <Metric
-              label="估算费用"
-              value={formatUsd(overview.totals.estimatedCostMicrousd)}
+              label={
+                incompletePrice && !missingPrice
+                  ? "已计价部分"
+                  : hasSubscriptions
+                    ? "API 参考费用"
+                    : "估算费用"
+              }
+              value={
+                missingPrice
+                  ? "未定价"
+                  : formatUsd(overview.totals.estimatedCostMicrousd)
+              }
             />
           </div>
         </CardContent>
@@ -583,7 +617,7 @@ export function UsagePage({
               </Button>
             )}
           </CardHeader>
-          <CardContent className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <CardContent className="min-h-0 flex-1">
             <TabsContent value="details" className="mt-0">
               {overview.rows.length ? (
                 <ItemGroup>
@@ -600,20 +634,21 @@ export function UsagePage({
                     >
                       <ItemContent>
                         <ItemTitle>
-                          {groupBy === "model" ? row.model : row.sourceName}
+                          <span className="truncate">
+                            {groupBy === "model" ? row.model : row.sourceName}
+                          </span>
                         </ItemTitle>
                         <ItemDescription>
-                          {formatInteger(row.requests)} 次请求 ·{" "}
-                          {row.pricingRuleName ?? "未匹配价格规则"}
+                          {formatInteger(row.requests)} 次请求
                         </ItemDescription>
                       </ItemContent>
                       <ItemActions className="text-right">
                         <div>
                           <div className="font-medium tabular-nums">
-                            {formatTokens(row.tokens.totalTokens)}
+                            {usagePrice(row)}
                           </div>
-                          <div className="text-xs text-muted-foreground">
-                            {formatUsd(row.estimatedCostMicrousd)}
+                          <div className="text-xs text-muted-foreground tabular-nums">
+                            {formatTokens(row.tokens.totalTokens)} Token
                           </div>
                         </div>
                       </ItemActions>
@@ -635,7 +670,9 @@ export function UsagePage({
               <Alert className="mb-3">
                 <HugeiconsIcon icon={InformationCircleIcon} />
                 <AlertTitle>
-                  OpenAI 官方参考价格
+                  {hasSubscriptions
+                    ? "OpenAI 官方 API 参考价格"
+                    : "OpenAI 官方参考价格"}
                   <Badge variant="secondary">
                     {officialPricingError
                       ? "同步失败"
@@ -655,6 +692,11 @@ export function UsagePage({
                     上次同步 {formatDate(officialCatalog.fetchedAtMs, true)}
                   </AlertDescription>
                 ) : null}
+                {overview.subscriptionPricingWarning && hasSubscriptions && (
+                  <AlertDescription>
+                    {overview.subscriptionPricingWarning}
+                  </AlertDescription>
+                )}
                 <AlertAction>
                   <Button
                     size="sm"
@@ -729,10 +771,7 @@ export function UsagePage({
               ) : (
                 <Empty>
                   <EmptyHeader>
-                    <EmptyTitle>使用官方参考价格</EmptyTitle>
-                    <EmptyDescription>
-                      还没有自定义价格规则；官方账号会使用缓存的参考价格。
-                    </EmptyDescription>
+                    <EmptyTitle>暂无自定义价格规则</EmptyTitle>
                   </EmptyHeader>
                 </Empty>
               )}
@@ -790,6 +829,7 @@ export function UsagePage({
 
       <UsageDetail
         row={selected}
+        subscriptions={subscriptions}
         groupBy={groupBy}
         onOpenChange={(open) => !open && setSelection(undefined)}
       />

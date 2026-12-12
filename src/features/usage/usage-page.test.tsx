@@ -13,7 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 import { mockCall } from "@/lib/ipc-mock"
 import { formatUsd } from "@/lib/format"
-import type { PricingRule, UsageOverview } from "@/types"
+import type { PricingRule, SubscriptionUsageRow, UsageOverview } from "@/types"
 import { UsagePage } from "./usage-page"
 
 const callMock = vi.hoisted(() => vi.fn())
@@ -42,6 +42,277 @@ beforeEach(() => {
   )
 })
 afterEach(cleanup)
+
+const fast: SubscriptionUsageRow = {
+  key: "fast",
+  accountId: "work",
+  localAccountId: "account-work",
+  sourceName: "工作账号",
+  model: "gpt-6.3-astra",
+  requestedTier: "priority",
+  actualTier: null,
+  speed: "fast",
+  planType: "plus",
+  requests: 1,
+  tokens: {
+    inputTokens: 10_000,
+    cachedInputTokens: 8_000,
+    cacheWriteInputTokens: 0,
+    outputTokens: 1_000,
+    reasoningOutputTokens: 200,
+    totalTokens: 11_000,
+  },
+  includedMultiplierTenths: 20,
+  estimatedCostMicrousd: 150_000,
+  partialCost: false,
+  ruleVersion: "2026-12-12",
+  status: "estimated",
+}
+
+it("没有确认的官方订阅行时保留原有费用视图，不从常规用量推断订阅", async () => {
+  render(
+    <UsagePage
+      refreshRevision={0}
+      days={7}
+      groupBy="model"
+      providers={[]}
+      onRefresh={vi.fn()}
+    />
+  )
+  expect(await screen.findByText("估算费用")).toBeDefined()
+  expect(screen.queryByRole("tab", { name: "订阅速度" })).toBeNull()
+})
+
+async function renderUsage(
+  subscriptions: SubscriptionUsageRow[],
+  groupBy: "model" | "account" = "model",
+  sourceKind: "official" | "provider" | "unattributed" = "official"
+) {
+  const sample = (await mockCall(
+    "usage_get_overview",
+    undefined
+  )) as UsageOverview
+  const row = {
+    ...sample.rows[0]!,
+    accountId: fast.accountId,
+    sourceKind,
+    model: groupBy === "model" ? fast.model : "多个模型",
+    tokens: { ...fast.tokens, totalTokens: 22_000 },
+    requests: 2,
+    estimatedCostMicrousd: 275_000,
+  }
+  callMock.mockImplementation((command, args) =>
+    command === "usage_get_overview"
+      ? Promise.resolve({
+          ...sample,
+          rows: [row],
+          subscriptionRows: subscriptions,
+        })
+      : mockCall(command, args)
+  )
+  render(
+    <UsagePage
+      refreshRevision={0}
+      days={7}
+      groupBy={groupBy}
+      providers={[]}
+      onRefresh={vi.fn()}
+    />
+  )
+  return screen.findByRole("button", {
+    name: groupBy === "model" ? /gpt-6.3-astra/ : /工作账号/,
+  })
+}
+
+it("明细按模型合并，只在详情按档位列出官方参考价，不重复请求或显示积分", async () => {
+  const standard: SubscriptionUsageRow = {
+    ...fast,
+    key: "standard",
+    actualTier: "default",
+    speed: "standard",
+    includedMultiplierTenths: 10,
+    estimatedCostMicrousd: 125_000,
+  }
+  const row = await renderUsage([
+    fast,
+    standard,
+    { ...fast, key: "other", model: "other", speed: "flex" },
+  ])
+  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    "明细",
+    "缓存",
+    "价格规则",
+  ])
+  expect(within(row).getByText("2 次请求")).toBeDefined()
+  expect(within(row).getByText(formatUsd(275_000))).toBeDefined()
+  expect(within(row).getByText(/Token/)).toBeDefined()
+  expect(screen.queryByText(/积分|Fast|订阅速度|官方参考价/)).toBeNull()
+  const reads = callMock.mock.calls.length
+  fireEvent.click(row)
+  const sheet = within(await screen.findByRole("dialog"))
+  const speeds = within(sheet.getByRole("region", { name: "官方账号用量" }))
+  expect(sheet.getByText("22,000 Token")).toBeDefined()
+  expect(sheet.getByText(formatUsd(275_000))).toBeDefined()
+  expect(speeds.getByText("Fast")).toBeDefined()
+  expect(speeds.getByText("标准")).toBeDefined()
+  expect(speeds.getByText("套餐 2×")).toBeDefined()
+  expect(speeds.getByText(/按设置估算/)).toBeDefined()
+  expect(speeds.getByText(/设置 Fast，实际 标准/)).toBeDefined()
+  expect(speeds.getByText(formatUsd(150_000))).toBeDefined()
+  expect(speeds.getByText(formatUsd(125_000))).toBeDefined()
+  expect(sheet.queryByText(/积分|Flex/)).toBeNull()
+  expect(callMock.mock.calls).toHaveLength(reads)
+})
+
+it("按账号只匹配官方账号 ID，保留同一账号下的不同模型和未定价状态", async () => {
+  const row = await renderUsage(
+    [
+      { ...fast, partialCost: true },
+      {
+        ...fast,
+        key: "unknown",
+        model: "other-model",
+        requestedTier: null,
+        speed: "unknown",
+        status: "unpriced",
+        estimatedCostMicrousd: null,
+        includedMultiplierTenths: null,
+      },
+      {
+        ...fast,
+        key: "elsewhere",
+        accountId: "personal",
+        model: "foreign-model",
+      },
+    ],
+    "account"
+  )
+  fireEvent.click(row)
+  const sheet = within(await screen.findByRole("dialog"))
+  expect(sheet.getByText(/gpt-6.3-astra/)).toBeDefined()
+  expect(sheet.getByText(/other-model/)).toBeDefined()
+  expect(sheet.getByText("速度未知")).toBeDefined()
+  expect(sheet.getByText("未定价")).toBeDefined()
+  expect(sheet.getByText("部分计价 " + formatUsd(150_000))).toBeDefined()
+  expect(sheet.queryByText(/foreign-model/)).toBeNull()
+})
+
+it("混合来源只拆分官方用量，套餐免费与 API 零价均不丢失", async () => {
+  const row = await renderUsage(
+    [{ ...fast, status: "free", estimatedCostMicrousd: 0 }],
+    "model",
+    "unattributed"
+  )
+  fireEvent.click(row)
+  const sheet = within(await screen.findByRole("dialog"))
+  expect(sheet.getByText("套餐免费")).toBeDefined()
+  expect(sheet.getByText(formatUsd(0))).toBeDefined()
+  expect(sheet.getByText(formatUsd(275_000))).toBeDefined()
+})
+
+it.each(["model", "account"] as const)(
+  "第三方 %s 分组不关联同名官方订阅",
+  async (groupBy) => {
+    const row = await renderUsage([fast], groupBy, "provider")
+    fireEvent.click(row)
+    const sheet = within(await screen.findByRole("dialog"))
+    expect(sheet.queryByRole("region", { name: "官方账号用量" })).toBeNull()
+    expect(sheet.getByText(formatUsd(275_000))).toBeDefined()
+  }
+)
+
+it.each([null, 125_000])(
+  "明细有缺价时正确区分未定价与部分计价 %s",
+  async (amount) => {
+    const sample = (await mockCall(
+      "usage_get_overview",
+      undefined
+    )) as UsageOverview
+    const overview: UsageOverview = {
+      ...sample,
+      totals: {
+        ...sample.totals,
+        estimatedCostMicrousd: amount ?? 0,
+        unpricedTokens: 100,
+      },
+      rows: [
+        {
+          ...sample.rows[0]!,
+          costStatus: "unpriced",
+          estimatedCostMicrousd: amount,
+        },
+      ],
+    }
+    callMock.mockImplementation((command, args) =>
+      command === "usage_get_overview"
+        ? Promise.resolve(overview)
+        : mockCall(command, args)
+    )
+    render(
+      <UsagePage
+        refreshRevision={0}
+        days={7}
+        groupBy="model"
+        providers={[]}
+        onRefresh={vi.fn()}
+      />
+    )
+    const row = await screen.findByRole("button", { name: /gpt-5.6/ })
+    if (amount == null) {
+      expect(screen.getAllByText("未定价")).toHaveLength(2)
+      expect(screen.queryByText(formatUsd(0))).toBeNull()
+    } else {
+      expect(screen.getByText("已计价部分")).toBeDefined()
+      expect(
+        within(row).getByText("部分计价 " + formatUsd(amount))
+      ).toBeDefined()
+    }
+  }
+)
+
+it("API 价目失败时仍展示订阅价同步结果，手动重试不会重复刷新", async () => {
+  const sample = (await mockCall(
+    "usage_get_overview",
+    undefined
+  )) as UsageOverview
+  const catalog = { contentSha256: "same", modelCount: 1 }
+  let reads = 0
+  let syncs = 0
+  callMock.mockImplementation((command, args) => {
+    if (command === "usage_get_overview") {
+      reads++
+      return Promise.resolve({
+        ...sample,
+        subscriptionRows: reads === 1 ? [] : [fast],
+      })
+    }
+    if (command === "usage_get_official_pricing")
+      return Promise.resolve(catalog)
+    if (command === "usage_refresh_official_pricing")
+      return Promise.resolve({
+        ...catalog,
+        apiRefreshError: ++syncs === 1 ? "API 暂不可用" : null,
+        usageRepriced: syncs === 1,
+      })
+    return mockCall(command, args)
+  })
+  render(
+    <UsagePage
+      refreshRevision={0}
+      days={7}
+      groupBy="model"
+      providers={[]}
+      onRefresh={vi.fn()}
+    />
+  )
+  expect(await screen.findByText("API 参考费用")).toBeDefined()
+  fireEvent.click(screen.getByRole("tab", { name: "价格规则" }))
+  expect(await screen.findByText(/API 暂不可用/)).toBeDefined()
+  fireEvent.click(screen.getByRole("button", { name: "重试" }))
+  await waitFor(() => expect(screen.queryByText(/API 暂不可用/)).toBeNull())
+  expect(syncs).toBe(2)
+  expect(reads).toBe(2)
+})
 
 it("价目哈希相同时，自动和手动同步仅在重算费用后刷新概览", async () => {
   const base = {

@@ -108,7 +108,57 @@ pub(crate) async fn usage_refresh_official_pricing(
     if url.host_str() != Some("developers.openai.com") || url.scheme() != "https" {
         return Err(AppError::Internal("官方价格地址域名校验失败。".into()));
     }
-    refresh_pricing_from(ledger.inner().clone(), client.current()?.get(url)).await
+    let http = client.current()?;
+    let ledger = ledger.inner().clone();
+    let subscription = async {
+        if !ledger.has_subscription_history()? {
+            return Ok::<_, AppError>(false);
+        }
+        let result =
+            fetch_subscription_catalog(http.get(crate::subscription_pricing::SOURCE_URL)).await;
+        let ledger = ledger.clone();
+        tokio::task::spawn_blocking(move || ledger.sync_subscription_catalog(result.ok()))
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+    };
+    // Public price documents only. Failures in one price source must not
+    // invalidate the last verified catalog for the other billing system.
+    let (api, subscription) = futures_util::future::join(
+        refresh_pricing_from(ledger.clone(), http.get(url)),
+        subscription,
+    )
+    .await;
+    let subscription_changed = subscription?;
+    let mut view = match api {
+        Ok(view) => view,
+        Err(error) if subscription_changed => {
+            let mut cached = catalog_view(ledger.official_pricing_catalog()?, true);
+            cached.api_refresh_error = Some(error.to_string());
+            cached
+        }
+        Err(error) => return Err(error),
+    };
+    view.usage_repriced |= subscription_changed;
+    Ok(view)
+}
+
+async fn fetch_subscription_catalog(
+    request: reqwest::RequestBuilder,
+) -> Result<crate::subscription_pricing::Catalog, AppError> {
+    let response = request
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    if !response.status().is_success()
+        || response.url().scheme() != "https"
+        || response.url().host_str() != Some("learn.chatgpt.com")
+    {
+        return Err(AppError::Internal("官方订阅价目响应无效。".into()));
+    }
+    let document = read_price_document(response).await?;
+    crate::subscription_pricing::parse_catalog(&document, chrono::Utc::now().timestamp_millis())
+        .map_err(AppError::Internal)
 }
 
 async fn refresh_pricing_from(
@@ -146,14 +196,6 @@ async fn refresh_pricing_from(
             response.status()
         )));
     }
-    if response
-        .content_length()
-        .is_some_and(|size| size as usize > official_pricing::MAX_DOCUMENT_BYTES)
-    {
-        return Err(AppError::Internal(
-            "官方价格文档超过 512KB 限制，已保留上次缓存。".into(),
-        ));
-    }
     let etag = response
         .headers()
         .get(reqwest::header::ETAG)
@@ -164,6 +206,22 @@ async fn refresh_pricing_from(
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let document = read_price_document(response).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let catalog = official_pricing::build_catalog(&document, now, etag, last_modified)
+        .map_err(AppError::Internal)?;
+    sync_pricing(ledger, Some(catalog), now).await
+}
+
+async fn read_price_document(response: reqwest::Response) -> Result<String, AppError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > official_pricing::MAX_DOCUMENT_BYTES as u64)
+    {
+        return Err(AppError::Internal(
+            "官方价格文档超过 512KB 限制，已保留上次缓存。".into(),
+        ));
+    }
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
@@ -176,12 +234,7 @@ async fn refresh_pricing_from(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let document = String::from_utf8(bytes)
-        .map_err(|_| AppError::Internal("官方价格文档不是 UTF-8。".into()))?;
-    let now = chrono::Utc::now().timestamp_millis();
-    let catalog = official_pricing::build_catalog(&document, now, etag, last_modified)
-        .map_err(AppError::Internal)?;
-    sync_pricing(ledger, Some(catalog), now).await
+    String::from_utf8(bytes).map_err(|_| AppError::Internal("官方价格文档不是 UTF-8。".into()))
 }
 
 async fn sync_pricing(
@@ -203,6 +256,7 @@ fn catalog_view(
     match catalog {
         Some(catalog) => OfficialPricingCatalogView {
             usage_repriced,
+            api_refresh_error: None,
             status: "cached".into(),
             source_url: catalog.source_url,
             version: Some(catalog.version),
@@ -224,6 +278,7 @@ fn catalog_view(
         },
         None => OfficialPricingCatalogView {
             usage_repriced,
+            api_refresh_error: None,
             status: "waiting".into(),
             source_url: official_pricing::SOURCE_URL.into(),
             version: None,

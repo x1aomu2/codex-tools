@@ -109,10 +109,29 @@ export type UsageRow = {
   sourceName: string
   tokens: TokenBreakdown
   requests: number
-  estimatedCostMicrousd?: number
+  estimatedCostMicrousd?: number | null
   costStatus: CostStatus
   pricingRuleName?: string
   pricingRuleVersion?: number
+}
+
+export type SubscriptionUsageRow = {
+  key: string
+  accountId: string
+  localAccountId: string | null
+  sourceName: string
+  model: string
+  requestedTier: string | null
+  actualTier: string | null
+  speed: string
+  planType: string | null
+  tokens: TokenBreakdown
+  requests: number
+  includedMultiplierTenths: number | null
+  estimatedCostMicrousd: number | null
+  partialCost: boolean
+  ruleVersion: string | null
+  status: "estimated" | "unpriced" | "free"
 }
 
 export type UsageOverview = {
@@ -127,6 +146,8 @@ export type UsageOverview = {
     unattributedTokens: number
   }
   rows: UsageRow[]
+  subscriptionRows?: SubscriptionUsageRow[]
+  subscriptionPricingWarning?: string | null
   models: string[]
   lastRefreshedAtMs?: number
   collectionStartedAtMs?: number
@@ -153,6 +174,7 @@ export type UsageTrendPoint = {
 
 export type OfficialPricingCatalog = {
   usageRepriced: boolean
+  apiRefreshError?: string | null
   status: "waiting" | "cached"
   sourceUrl: string
   version?: number

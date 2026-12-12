@@ -28,8 +28,35 @@ pub(crate) struct ParsedUsageEvent {
     pub occurred_at_ms: i64,
     pub model: String,
     pub model_provider: Option<String>,
+    pub requested_tier: Option<String>,
+    pub actual_tier: Option<String>,
+    pub plan_type: Option<String>,
+    pub free_review: bool,
+    /// A cumulative delta can span multiple calls. Its start must still belong
+    /// to the same authenticated login for the subscription breakdown.
+    pub combined_since_ms: Option<i64>,
     pub usage: TokenUsage,
     pub quality: UsageQuality,
+}
+
+// A paginated rollout's physical cursor ID can differ from the logical thread
+// that owns its settings. Keep the latter across incremental reads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SpeedState {
+    thread_id: Option<String>,
+    requested_tier: Option<String>,
+    changed_since_usage: bool,
+    provider_changed: bool,
+    previous_usage_ms: Option<i64>,
+    free_review: bool,
+}
+
+fn usage_label(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +78,19 @@ pub(crate) struct ParserState {
     pub boundary_marker_required: bool,
     pub last_cumulative_usage: Option<TokenUsage>,
     pub parent_rollout_id: Option<String>,
+    pub speed: SpeedState,
+}
+
+impl ParserState {
+    fn observe_provider(&mut self, provider: &str) {
+        self.speed.provider_changed |= self.model_provider.as_deref() != Some(provider);
+        self.model_provider = Some(provider.to_owned());
+    }
+
+    fn observe_model(&mut self, model: &str) {
+        self.speed.changed_since_usage |= self.model.as_deref() != Some(model);
+        self.model = Some(model.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +165,18 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
 
     match record_type {
         Some("session_meta") => {
+            if state.speed.thread_id.is_none() {
+                state.speed.thread_id =
+                    usage_label(value.pointer("/payload/id")).map(str::to_owned);
+                state.speed.free_review = value
+                    .pointer("/payload/thread_source")
+                    .and_then(Value::as_str)
+                    == Some("guardian_review")
+                    || value
+                        .pointer("/payload/source/internal")
+                        .and_then(Value::as_str)
+                        == Some("guardian");
+            }
             // Child logs contain copied parent metadata after their own header.
             // The file owner is immutable; inherited metadata cannot replace it.
             if state.rollout_id.is_some() {
@@ -164,7 +216,7 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 .map(str::trim)
                 .filter(|provider| !provider.is_empty())
             {
-                state.model_provider = Some(provider.to_owned());
+                state.observe_provider(provider);
             }
             Ok(LineResult::Ignored)
         }
@@ -197,7 +249,7 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
             {
-                state.model = Some(model.to_owned());
+                state.observe_model(model);
             }
             if let Some(provider) = payload
                 .and_then(|payload| {
@@ -209,7 +261,7 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 .map(str::trim)
                 .filter(|provider| !provider.is_empty())
             {
-                state.model_provider = Some(provider.to_owned());
+                state.observe_provider(provider);
             }
             if !state.boundary_marker_required
                 && state.usage_boundary == UsageBoundaryState::AwaitingSubagentBoundaryMarker
@@ -222,13 +274,40 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
             let settings = value
                 .get("payload")
                 .and_then(|payload| payload.get("thread_settings"));
+            // Copied settings keep their original thread_id. An old snapshot
+            // without an owner is ambiguous until a child's own history begins.
+            let owned = match value.pointer("/payload/thread_id") {
+                None | Some(Value::Null) => matches!(
+                    state.usage_boundary,
+                    UsageBoundaryState::Regular | UsageBoundaryState::Started
+                ),
+                Some(id) => {
+                    let owner = state
+                        .speed
+                        .thread_id
+                        .as_deref()
+                        .or(state.rollout_id.as_deref());
+                    if owner.is_none() || usage_label(Some(id)) != owner {
+                        return Ok(LineResult::Ignored);
+                    }
+                    true
+                }
+            };
+            // Legacy children can announce their provider before task_started
+            // without a thread ID. Preserve the model and provider fallback,
+            // while keeping unowned speed settings out of child billing.
+            if owned {
+                let tier = usage_label(settings.and_then(|s| s.get("service_tier")));
+                state.speed.changed_since_usage |= state.speed.requested_tier.as_deref() != tier;
+                state.speed.requested_tier = tier.map(str::to_owned);
+            }
             if let Some(model) = settings
                 .and_then(|settings| settings.get("model"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
             {
-                state.model = Some(model.to_owned());
+                state.observe_model(model);
             }
             if let Some(provider) = settings
                 .and_then(|settings| {
@@ -240,7 +319,7 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 .map(str::trim)
                 .filter(|provider| !provider.is_empty())
             {
-                state.model_provider = Some(provider.to_owned());
+                state.observe_provider(provider);
             }
             Ok(LineResult::Ignored)
         }
@@ -288,17 +367,47 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 Err(error) => return Ok(LineResult::Warning(error)),
             };
 
-            let (usage, quality) = parse_usage(usage)?;
-            let (usage, quality) = match incremental_usage(info, usage, quality, state) {
+            let (last, quality) = parse_usage(usage)?;
+            let (usage, quality) = match incremental_usage(info, last, quality, state) {
                 Ok(Some(usage)) => usage,
                 Ok(None) => return Ok(LineResult::Ignored),
                 Err(warning) => return Ok(LineResult::Warning(warning)),
+            };
+            // A delta spanning several requests cannot safely be assigned to
+            // the latest speed after a switch. Duplicates above keep the flag.
+            let changed = std::mem::take(&mut state.speed.changed_since_usage);
+            let crossed_provider = std::mem::take(&mut state.speed.provider_changed);
+            let previous = state.speed.previous_usage_ms.replace(timestamp);
+            // A zero lower bound fails the login-interval check for every
+            // activation, including when the log switches away and back.
+            let combined_since_ms = (usage != last).then(|| {
+                previous
+                    .filter(|&ms| !crossed_provider && ms <= timestamp)
+                    .unwrap_or(0)
+            });
+            let requested_tier = if changed && usage != last {
+                None
+            } else {
+                state.speed.requested_tier.clone()
+            };
+            // Standard Codex token_count snapshots carry no response tier.
+            // Never infer it from settings, rate limits or a nearby response.
+            let actual_tier = if usage == last {
+                usage_label(value.pointer("/payload/actual_service_tier")).map(str::to_owned)
+            } else {
+                None
             };
             Ok(LineResult::Event(ParsedUsageEvent {
                 ordinal,
                 occurred_at_ms: timestamp,
                 model: state.model.clone().unwrap_or_else(|| "unknown".into()),
                 model_provider: state.model_provider.clone(),
+                requested_tier,
+                actual_tier,
+                combined_since_ms,
+                plan_type: usage_label(value.pointer("/payload/rate_limits/plan_type"))
+                    .map(str::to_owned),
+                free_review: state.speed.free_review,
                 usage,
                 quality,
             }))
@@ -450,6 +559,118 @@ pub(crate) fn is_inter_agent_trigger_line(line: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{TokenUsage, parse_rollout_text};
+
+    fn speed_usage(total: u64) -> String {
+        serde_json::json!({
+            "type": "event_msg", "timestamp": 1797055200,
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10},
+                "total_token_usage": {"input_tokens": total * 8 / 10,
+                    "output_tokens": total * 2 / 10, "total_tokens": total}
+            }}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn speed_is_a_thread_snapshot_but_plan_and_served_tier_are_per_request() {
+        let mut event: serde_json::Value = serde_json::from_str(&speed_usage(10)).unwrap();
+        event["payload"]["rate_limits"] = serde_json::json!({"plan_type":"plus"});
+        event["payload"]["actual_service_tier"] = "default".into();
+        let text = [
+            r#"{"type":"session_meta","payload":{"id":"owner"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"owner","thread_settings":{"service_tier":"priority"}}}"#,
+            &event.to_string(),
+            &speed_usage(20),
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"ultrafast"}}}"#,
+            &speed_usage(30),
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6.3-astra"}}}"#,
+            &speed_usage(40),
+        ].join("\n");
+        let events = parse_rollout_text(&text).events;
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].requested_tier.as_deref(), Some("priority"));
+        assert_eq!(events[0].actual_tier.as_deref(), Some("default"));
+        assert_eq!(events[0].plan_type.as_deref(), Some("plus"));
+        assert_eq!(events[1].requested_tier.as_deref(), Some("priority"));
+        assert_eq!(events[1].plan_type, None);
+        assert_eq!(events[1].actual_tier, None);
+        assert_eq!(events[2].requested_tier.as_deref(), Some("ultrafast"));
+        assert_eq!(events[3].requested_tier, None);
+    }
+
+    #[test]
+    fn ambiguous_cumulative_delta_after_switch_keeps_tokens_without_a_speed() {
+        let text = [
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"default"}}}"#,
+            &speed_usage(10),
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"fast"}}}"#,
+            &speed_usage(10),
+        ].join("\n");
+        let parsed = parse_rollout_text(&text);
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].requested_tier.as_deref(), Some("default"));
+        let mut state = parsed.state;
+        // Simulate the cursor surviving an incremental refresh.
+        state.speed = serde_json::from_str(&serde_json::to_string(&state.speed).unwrap()).unwrap();
+        let mut next =
+            |total| match super::parse_line(speed_usage(total).as_bytes(), &mut state).unwrap() {
+                super::LineResult::Event(event) => event,
+                _ => panic!("expected token event"),
+            };
+        let ambiguous = next(40);
+        assert_eq!(ambiguous.usage.total_tokens, 30);
+        assert_eq!(ambiguous.requested_tier, None);
+        assert_eq!(next(50).requested_tier.as_deref(), Some("fast"));
+    }
+
+    #[test]
+    fn child_does_not_inherit_tier_or_free_review_from_copied_snapshots() {
+        let text = [
+            r#"{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"parent","thread_source":"guardian_review"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"priority"}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#,
+            &speed_usage(10),
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"child","thread_settings":{"service_tier":"default"}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"parent","thread_settings":{"service_tier":"fast"}}}"#,
+            &speed_usage(20),
+        ].join("\n");
+        let events = parse_rollout_text(&text).events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].requested_tier, None);
+        assert_eq!(events[1].requested_tier.as_deref(), Some("default"));
+        assert!(!events[1].free_review);
+    }
+
+    #[test]
+    fn page_cursor_uses_logical_thread_identity_and_only_guardian_is_free() {
+        for (source, free) in [
+            (serde_json::json!({"source":{"subagent":"review"}}), false),
+            (serde_json::json!({"source":{"internal":"guardian"}}), true),
+            (serde_json::json!({"thread_source":"guardian_review"}), true),
+        ] {
+            let mut state = super::ParserState {
+                rollout_id: Some("logical-page-2".into()),
+                ..Default::default()
+            };
+            let mut header = serde_json::json!({"type":"session_meta","payload":source});
+            header["payload"]["id"] = "logical".into();
+            super::parse_line(header.to_string().as_bytes(), &mut state).unwrap();
+            super::parse_line(
+                br#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"logical","thread_settings":{"service_tier":"custom-tier","approvals_reviewer":"guardian"}}}"#,
+                &mut state,
+            ).unwrap();
+            let super::LineResult::Event(event) =
+                super::parse_line(speed_usage(10).as_bytes(), &mut state).unwrap()
+            else {
+                panic!("expected token event");
+            };
+            assert_eq!(event.requested_tier.as_deref(), Some("custom-tier"));
+            assert_eq!(event.free_review, free);
+        }
+    }
 
     #[test]
     fn repeated_snapshots_and_confirmed_resets_do_not_inflate_usage() {

@@ -23,6 +23,7 @@ mod session_bridge;
 mod session_index;
 mod state;
 mod storage;
+mod subscription_pricing;
 mod usage_log;
 #[cfg(windows)]
 mod webview_privacy;

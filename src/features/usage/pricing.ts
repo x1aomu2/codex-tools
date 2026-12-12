@@ -1,7 +1,49 @@
-import type { BillingMode, PricingRule, Provider } from "@/types"
+import { formatUsd } from "@/lib/format"
+import type {
+  BillingMode,
+  PricingRule,
+  Provider,
+  SubscriptionUsageRow,
+  UsageRow,
+} from "@/types"
 
 const GLOBAL_SOURCE_VALUE = "__all_third_party_apis__"
 const PROVIDER_SOURCE_PREFIX = "__provider__:"
+
+export function usagePrice(row: UsageRow | SubscriptionUsageRow) {
+  if (row.estimatedCostMicrousd == null) return "未定价"
+  const partial =
+    "partialCost" in row
+      ? row.partialCost
+      : row.costStatus === "partial" || row.costStatus === "unpriced"
+  const price = formatUsd(row.estimatedCostMicrousd)
+  return partial ? `部分计价 ${price}` : price
+}
+
+export function formatMultiplier(tenths: number | null) {
+  return tenths == null ? "未知" : `${tenths / 10}×`
+}
+
+export function speedLabel(speed: string) {
+  switch (speed) {
+    case "default":
+    case "standard":
+      return "标准"
+    case "priority":
+    case "fast":
+      return "Fast"
+    case "ultrafast":
+      return "Ultrafast"
+    case "flex":
+      return "Flex"
+    case "auto":
+      return "Auto"
+    case "unknown":
+      return "速度未知"
+    default:
+      return speed
+  }
+}
 
 export type PricingSource =
   { kind: "global" } | { kind: "provider"; providerId: string }
