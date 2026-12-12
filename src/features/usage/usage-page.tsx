@@ -305,6 +305,7 @@ export function UsagePage({
         // The network refresh below can still recover when no cache is present.
       }
 
+      if (cancelled) return
       try {
         const catalog = await refreshOfficialPricingOnce()
         if (cancelled) return

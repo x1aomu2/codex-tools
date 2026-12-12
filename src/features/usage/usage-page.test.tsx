@@ -33,12 +33,32 @@ const rule: PricingRule = {
   updatedAtMs: 0,
 }
 
+const cachedCatalog = {
+  status: "cached",
+  sourceUrl: "",
+  modelCount: 0,
+  models: [],
+  rates: [],
+  contentSha256: "same",
+  usageRepriced: false,
+}
+
+// A delayed background sync can otherwise be shared with another test's page.
+const mockUsage: typeof mockCall = (command, args) => {
+  if (
+    command === "usage_get_official_pricing" ||
+    command === "usage_refresh_official_pricing"
+  )
+    return Promise.resolve(cachedCatalog)
+  return mockCall(command, args)
+}
+
 beforeEach(() => {
   callMock.mockReset()
   callMock.mockImplementation((command, args) =>
     command === "usage_list_pricing_rules"
       ? Promise.resolve([rule])
-      : mockCall(command, args)
+      : mockUsage(command, args)
   )
 })
 afterEach(cleanup)
@@ -108,7 +128,7 @@ async function renderUsage(
           rows: [row],
           subscriptionRows: subscriptions,
         })
-      : mockCall(command, args)
+      : mockUsage(command, args)
   )
   render(
     <UsagePage
@@ -246,7 +266,7 @@ it.each([null, 125_000])(
     callMock.mockImplementation((command, args) =>
       command === "usage_get_overview"
         ? Promise.resolve(overview)
-        : mockCall(command, args)
+        : mockUsage(command, args)
     )
     render(
       <UsagePage
@@ -269,6 +289,26 @@ it.each([null, 125_000])(
     }
   }
 )
+
+it("读取缓存期间退出用量页，不再启动价格同步", async () => {
+  const cached = mockCall("usage_get_official_pricing", undefined)
+  callMock.mockImplementation((command, args) =>
+    command === "usage_get_official_pricing" ? cached : mockUsage(command, args)
+  )
+  const page = render(
+    <UsagePage
+      refreshRevision={0}
+      days={7}
+      groupBy="model"
+      providers={[]}
+      onRefresh={vi.fn()}
+    />
+  )
+  expect(callMock).toHaveBeenCalledWith("usage_get_official_pricing")
+  page.unmount()
+  await cached
+  expect(callMock).not.toHaveBeenCalledWith("usage_refresh_official_pricing")
+})
 
 it("API 价目失败时仍展示订阅价同步结果，手动重试不会重复刷新", async () => {
   const sample = (await mockCall(
@@ -315,14 +355,6 @@ it("API 价目失败时仍展示订阅价同步结果，手动重试不会重复
 })
 
 it("价目哈希相同时，自动和手动同步仅在重算费用后刷新概览", async () => {
-  const base = {
-    status: "cached",
-    sourceUrl: "",
-    modelCount: 0,
-    models: [],
-    rates: [],
-    contentSha256: "same",
-  }
   const repriced = [true, true, false]
   let finishAutomatic!: () => void
   const automatic = new Promise<void>((resolve) => {
@@ -343,11 +375,11 @@ it("价目哈希相同时，自动和手动同步仅在重算费用后刷新概�
       })
     }
     if (command === "usage_get_official_pricing")
-      return Promise.resolve({ ...base, usageRepriced: false })
+      return Promise.resolve(cachedCatalog)
     if (command === "usage_refresh_official_pricing") {
       const index = requests++
       return (index === 0 ? automatic : Promise.resolve()).then(() => ({
-        ...base,
+        ...cachedCatalog,
         usageRepriced: repriced[index],
       }))
     }
