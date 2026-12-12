@@ -119,7 +119,7 @@ function harness(
     const models = data.models.map((model) => ({
       ...model,
       supportedReasoningEfforts: model.supportedReasoningEfforts?.filter(
-        (level) => level.reasoningEffort !== "ultra"
+        (level) => !["ultra", "persistent"].includes(level.reasoningEffort)
       ),
     }))
     return {
@@ -420,6 +420,23 @@ describe("model unlock reasoning levels", () => {
     expect(efforts(data.models[0])).toEqual(sixLevels.slice(0, 4))
     expect(data.hasModelSupportingUltraReasoningEffort).toBe(false)
     expect(h.client.setQueryData).not.toHaveBeenCalled()
+  })
+
+  it("selects Persistent by default and restores the usual effort when withdrawn", () => {
+    const levels = [...sixLevels, "persistent"]
+    const h = harness(
+      [{ ...entry(levels), default_reasoning_level: "persistent" }],
+      { nativeFilter: true }
+    )
+    const selected = () => h.observers[0]!.getCurrentResult().data.defaultModel!
+    expect(efforts(selected())).toEqual(levels)
+    expect(selected().defaultReasoningEffort).toBe("persistent")
+    expect(selected().serviceTiers).toEqual([])
+
+    h.window.__CODEX_TOOLS_MODEL_CATALOG__.models = [entry()]
+    h.install()
+    expect(efforts(selected())).toEqual(sixLevels)
+    expect(selected().defaultReasoningEffort).toBe("low")
   })
 
   it("never adds Ultra to a Max-only model even when the native gate is closed", () => {

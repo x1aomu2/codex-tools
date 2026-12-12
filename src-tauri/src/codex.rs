@@ -26,6 +26,8 @@ const MAX_CODEX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CODEX_AUTH_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MODEL_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const CHAT_ROUTE_COMMENT: &str = "# codex-tools-chat ";
+const SAVED_EFFORT_COMMENT: &str = "# codex-tools-previous-effort ";
+const EFFORT_KEY: &str = "model_reasoning_effort";
 
 /// 序列化模型目录内容；没有可用模型时返回 `None`（应用时跳过写目录，
 /// 避免用空目录覆盖正在使用的模型目录）。
@@ -157,6 +159,16 @@ impl ConfigManager {
         provider: &ProviderProfile,
         target: &crate::chat_proxy::ActivationTarget,
     ) -> Result<ConfigPatchPreview, AppError> {
+        self.preview_provider(codex_home, provider, target, false)
+    }
+
+    pub(crate) fn preview_provider(
+        &self,
+        codex_home: &Path,
+        provider: &ProviderProfile,
+        target: &crate::chat_proxy::ActivationTarget,
+        switching: bool,
+    ) -> Result<ConfigPatchPreview, AppError> {
         let path = codex_home.join("config.toml");
         let auth_path = path.with_file_name("auth.json");
         let catalog_path = codex_home.join(MODEL_CATALOG_DIR).join(MODEL_CATALOG_FILE);
@@ -187,11 +199,12 @@ impl ConfigManager {
         let headers = merged_headers(provider);
         // 准备模型目录内容，但不在此写入磁盘：预览是只读操作，目录文件在
         // 真正应用时才落盘，避免未应用的预览覆盖正在使用的模型目录。
-        let catalog = catalog_bytes(
-            &model_unlock::build_model_catalog_with_windows_for_provider(provider, codex_home),
-        );
+        let models =
+            model_unlock::build_model_catalog_with_windows_for_provider(provider, codex_home);
+        let catalog = catalog_bytes(&models);
         let mut document = parse_config_document(&original)?;
         let effective_model = effective_provider_model(&document, &candidate_models(provider))?;
+        let managed = restore_saved_efforts(&mut document);
         apply_custom_fields(
             &mut document,
             &provider.name,
@@ -199,6 +212,9 @@ impl ConfigManager {
             &headers,
             &effective_model,
         )?;
+        if (switching || managed) && uses_persistent_default(&document, &models) {
+            use_catalog_effort(&mut document);
+        }
         if let Some(key) = &target.proxy_api_key {
             let table = document["model_providers"][MANAGED_PROVIDER_ID]
                 .as_table_mut()
@@ -732,6 +748,112 @@ pub fn inspect(codex_home: &Path) -> ConfigInspection {
     }
 }
 
+fn active_profile(document: &DocumentMut) -> Option<&Item> {
+    let profile = document.get("profile")?.as_str()?;
+    document.get("profiles")?.get(profile)
+}
+
+fn uses_persistent_default(
+    document: &DocumentMut,
+    catalog: &[crate::models::CodexModelInfo],
+) -> bool {
+    let selected = active_profile(document)
+        .and_then(|profile| profile.get("model"))
+        .or_else(|| document.get("model"))
+        .and_then(Item::as_str);
+    catalog.iter().any(|entry| {
+        Some(entry.slug.as_str()) == selected
+            && entry.default_reasoning_level.as_deref() == Some("persistent")
+    })
+}
+
+fn effort_table<'a>(
+    document: &'a mut DocumentMut,
+    profile: Option<&str>,
+) -> Option<&'a mut dyn toml_edit::TableLike> {
+    match profile {
+        Some(name) => document
+            .get_mut("profiles")?
+            .get_mut(name)?
+            .as_table_like_mut(),
+        None => Some(document.as_table_mut()),
+    }
+}
+
+// Codex 优先使用已保存的强度。切换时临时让当前模型采用目录默认值，
+// 不把 persistent 写成会影响同一服务其他模型的全局选项。
+fn use_catalog_effort(document: &mut DocumentMut) {
+    let profile = document
+        .get("profile")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+    let mut saved = Vec::new();
+    for scope in std::iter::once(None).chain(profile.map(Some)) {
+        let Some(table) = effort_table(document, scope.as_deref()) else {
+            continue;
+        };
+        if let Some(item) = table.get(EFFORT_KEY).filter(|item| item.is_str()) {
+            saved.push((scope, item.to_string()));
+            table.remove(EFFORT_KEY);
+        }
+    }
+    if !saved.is_empty() {
+        // 与受管 provider 一起原子提交和回滚。只保留强度值及其行尾注释。
+        let json = serde_json::to_string(&saved).expect("string pairs serialize");
+        document["model_provider"]
+            .as_value_mut()
+            .unwrap()
+            .decor_mut()
+            .set_suffix(format!(" {SAVED_EFFORT_COMMENT}{json}"));
+    }
+}
+
+// 若用户已经手动指定强度，保留新设置，常规同步也不再接管。
+fn restore_saved_efforts(document: &mut DocumentMut) -> bool {
+    let Some(provider) = document
+        .get_mut("model_provider")
+        .and_then(Item::as_value_mut)
+        .filter(|item| item.as_str() == Some(MANAGED_PROVIDER_ID))
+    else {
+        return false;
+    };
+    let Some(saved) = provider
+        .decor()
+        .suffix()
+        .and_then(|s| s.as_str())
+        .and_then(|s| s.trim().strip_prefix(SAVED_EFFORT_COMMENT))
+        .and_then(|s| serde_json::from_str::<Vec<(Option<String>, String)>>(s).ok())
+    else {
+        return false;
+    };
+    provider.decor_mut().set_suffix("");
+    let mut unchanged = !saved.is_empty()
+        && !document.contains_key(EFFORT_KEY)
+        && active_profile(document).is_none_or(|profile| profile.get(EFFORT_KEY).is_none());
+    for (scope, raw) in saved {
+        let Some(table) = effort_table(document, scope.as_deref()) else {
+            unchanged = false;
+            continue;
+        };
+        if table.contains_key(EFFORT_KEY) {
+            unchanged = false;
+            continue;
+        }
+        // 注释可能由外部程序修改，仅提取已解析的字符串，绝不拼回原始 TOML。
+        if let Some(value) = format!("{EFFORT_KEY}={raw}")
+            .parse::<DocumentMut>()
+            .ok()
+            .and_then(|mut doc| doc.remove(EFFORT_KEY))
+            .filter(|item| item.is_str())
+        {
+            table.insert(EFFORT_KEY, value);
+        } else {
+            unchanged = false;
+        }
+    }
+    unchanged
+}
+
 fn apply_custom_fields(
     document: &mut DocumentMut,
     provider_name: &str,
@@ -825,15 +947,20 @@ fn refresh_background_model_files_with(
     let retired = managed
         .as_deref()
         .filter(|model| !candidates.iter().any(|m| m == model));
+    if !catalog_changed && retired.is_none() {
+        return Ok(false);
+    }
+    let catalog = model_unlock::build_model_catalog_with_windows_for_provider(provider, home);
     let mut patch = None;
-    if let Some(previous) = retired {
+    if let Some(previous) = managed.as_deref() {
         let original = read_optional(&config)?;
         let mut document = parse_config_document(&original)?;
         let table = document
             .get("model_providers")
             .and_then(|item| item.get(MANAGED_PROVIDER_ID));
         let catalog_path = format!("{MODEL_CATALOG_DIR}/{MODEL_CATALOG_FILE}");
-        if document.get("model").and_then(Item::as_str) == Some(previous)
+        if (retired.is_some() || original.contains(SAVED_EFFORT_COMMENT))
+            && document.get("model").and_then(Item::as_str) == Some(previous)
             && document.get("model_provider").and_then(Item::as_str) == Some(MANAGED_PROVIDER_ID)
             && document.get("model_catalog_json").and_then(Item::as_str)
                 == Some(catalog_path.as_str())
@@ -843,19 +970,26 @@ fn refresh_background_model_files_with(
                 == Some(expected_url.trim_end_matches('/'))
         {
             let next = effective_provider_model(&document, &candidates)?;
-            let model = document["model"]
-                .as_value_mut()
-                .expect("matched a TOML string");
-            let decor = model.decor().clone();
-            *model = Value::from(next.as_str());
-            *model.decor_mut() = decor;
-            patch = Some((original, document.to_string(), next));
+            if retired.is_some() {
+                let model = document["model"]
+                    .as_value_mut()
+                    .expect("matched a TOML string");
+                let decor = model.decor().clone();
+                *model = Value::from(next.as_str());
+                *model.decor_mut() = decor;
+            }
+            if !uses_persistent_default(&document, &catalog) {
+                restore_saved_efforts(&mut document);
+            }
+            let rendered = document.to_string();
+            if rendered != original {
+                patch = Some((original, rendered, next));
+            }
         }
     }
     if !catalog_changed && patch.is_none() {
         return Ok(false);
     }
-    let catalog = model_unlock::build_model_catalog_with_windows_for_provider(provider, home);
     crate::activation::ensure_codex_stopped(store)?;
     let Some((original, rendered, next)) = patch else {
         model_unlock::write_model_catalog(home, &catalog)?;
@@ -974,6 +1108,7 @@ fn clear_custom_provider_fields(
     document: &mut DocumentMut,
     managed_model: Option<&str>,
 ) -> Result<(), AppError> {
+    restore_saved_efforts(document);
     let root = document.as_table_mut();
     root.remove("model_provider");
     // 只有当我们之前写入的第三方模型仍然生效时，才把它一并移除，
@@ -1182,7 +1317,11 @@ fn managed_custom_preview(
     let mut preview = DocumentMut::new();
     for key in ["model", "model_provider", "model_catalog_json"] {
         if let Some(item) = document.get(key) {
-            preview[key] = item.clone();
+            preview[key] = if key == "model_provider" {
+                value(MANAGED_PROVIDER_ID)
+            } else {
+                item.clone()
+            };
         }
     }
     if let Some(source) = document
@@ -1349,6 +1488,124 @@ mod tests {
                 assert_eq!(fs::read(catalog).unwrap(), old_catalog);
             }
         }
+    }
+
+    #[test]
+    fn persistent_switch_uses_catalog_defaults_then_restores_only_untouched_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        let original = "model_reasoning_effort = 'high' # original\nservice_tier = 'default'\nprofile = 'work'\n\
+            [profiles.work]\nmodel_reasoning_effort = 'xhigh'\n[profiles.other]\nmodel_reasoning_effort = 'low'\n";
+        fs::write(&config, original).unwrap();
+        let mut p = provider();
+        p.available_models = vec!["gpt-6.3-astra".into()];
+        let manager = ConfigManager::default();
+        let target = direct_target(&p.base_url);
+        let preview = manager.preview_provider(home, &p, &target, true).unwrap();
+        assert!(!preview.rendered.contains(SAVED_EFFORT_COMMENT));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        let applied = manager.apply(&preview.operation_id).unwrap();
+        let read = || parse_config_document(&fs::read_to_string(&config).unwrap()).unwrap();
+        let mut switched = read();
+        assert!(switched.get(EFFORT_KEY).is_none());
+        assert!(switched["profiles"]["work"].get(EFFORT_KEY).is_none());
+        assert_eq!(
+            switched["profiles"]["other"][EFFORT_KEY].as_str(),
+            Some("low")
+        );
+        assert_eq!(switched["service_tier"].as_str(), Some("default"));
+        clear_custom_provider_fields(&mut switched, Some("gpt-6.3-astra")).unwrap();
+        assert_eq!(switched[EFFORT_KEY].as_str(), Some("high"));
+        assert!(switched.to_string().contains("# original"));
+        assert_eq!(
+            switched["profiles"]["work"][EFFORT_KEY].as_str(),
+            Some("xhigh")
+        );
+        manager.rollback_applied(applied).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+
+        for switching in [true, true, false] {
+            let preview = manager
+                .preview_provider(home, &p, &target, switching)
+                .unwrap();
+            manager.apply(&preview.operation_id).unwrap();
+            assert_eq!(
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .matches(SAVED_EFFORT_COMMENT)
+                    .count(),
+                1
+            );
+        }
+        let mut manual = read();
+        manual[EFFORT_KEY] = value("medium");
+        fs::write(&config, manual.to_string()).unwrap();
+        let sync = manager.preview_custom(home, &p, &target).unwrap();
+        manager.apply(&sync.operation_id).unwrap();
+        let mut updated = read();
+        assert_eq!(updated[EFFORT_KEY].as_str(), Some("medium"));
+        clear_custom_provider_fields(&mut updated, Some("gpt-6.3-astra")).unwrap();
+        assert_eq!(updated[EFFORT_KEY].as_str(), Some("medium"));
+    }
+
+    #[test]
+    fn persistent_sync_keeps_manual_profile_effort_even_if_only_root_was_saved() {
+        let mut doc = parse_config_document(
+            "profile = 'work'\nmodel_provider = 'custom'\nmodel_reasoning_effort = 'high'\n\
+             [profiles]\nwork = { model = 'gpt-6.3-astra' }\n",
+        )
+        .unwrap();
+        use_catalog_effort(&mut doc);
+        doc["profiles"]["work"][EFFORT_KEY] = value("medium");
+        let mut edited = parse_config_document(&doc.to_string()).unwrap();
+        assert!(!restore_saved_efforts(&mut edited));
+        assert_eq!(edited[EFFORT_KEY].as_str(), Some("high"));
+        assert_eq!(
+            edited["profiles"]["work"][EFFORT_KEY].as_str(),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn persistent_switch_restores_effort_on_provider_change_or_capability_withdrawal() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        let store = crate::storage::Store::open(home.join("data")).unwrap();
+        let mut p = provider();
+        let slug = "gpt-6.3-astra";
+        p.available_models = vec![slug.into()];
+        let manager = ConfigManager::default();
+        let activate = |provider: &ProviderProfile| {
+            let preview = manager
+                .preview_provider(home, provider, &direct_target(&provider.base_url), true)
+                .unwrap();
+            manager.apply(&preview.operation_id).unwrap();
+        };
+        fs::write(&config, "model_reasoning_effort = 'high'\n").unwrap();
+        activate(&p);
+        activate(&provider());
+        let check = || {
+            let text = fs::read_to_string(&config).unwrap();
+            assert!(!text.contains(SAVED_EFFORT_COMMENT));
+            assert_eq!(
+                parse_config_document(&text).unwrap()[EFFORT_KEY].as_str(),
+                Some("high")
+            );
+        };
+        check();
+        activate(&p);
+        store.save_last_managed_model(Some(slug.into())).unwrap();
+        p.models_dev_meta.insert(
+            slug.into(),
+            crate::models::ProviderModelsDevMeta {
+                supported_reasoning_levels: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            },
+        );
+        assert!(refresh_background_model_files(&store, home, &p, &p.base_url, true).unwrap());
+        check();
     }
 
     #[test]

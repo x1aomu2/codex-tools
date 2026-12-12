@@ -218,7 +218,7 @@ fn normalize_reasoning_effort(value: &str) -> Option<String> {
     let effort = value.trim().to_ascii_lowercase();
     matches!(
         effort.as_str(),
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
     )
     .then_some(effort)
 }
@@ -498,14 +498,15 @@ mod tests {
             for nested in [false, true] {
                 let mut item = json!({key: [
                     " low ", {"effort": "HIGH"}, {"reasoning_effort": "max"},
-                    {"reasoningEffort": "ultra"}, "max", "unknown", null,
+                    {"reasoningEffort": "ultra"}, {"effort":" Persistent "},
+                    "persistent", "max", "disabled", "unknown", null,
                 ], "defaultReasoningEffort": " MAX "});
                 if nested {
                     item = json!({"capabilities": item});
                 }
                 assert_eq!(
                     parse_model_reasoning_levels(&item).unwrap(),
-                    ["low", "high", "max", "ultra"]
+                    ["low", "high", "max", "ultra", "persistent"]
                 );
                 assert_eq!(parse_default_reasoning_level(&item).as_deref(), Some("max"));
             }

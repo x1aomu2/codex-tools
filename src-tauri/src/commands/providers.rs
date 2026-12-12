@@ -819,7 +819,7 @@ pub(crate) async fn connections_activate(
         // 配置文件中的任意第三方 provider 都会归一为 "custom"，但旧 rollout
         // 仍可能保留已删除的 codex_tools_openai_relay。始终调用修复引擎；
         // 正常 custom -> custom 历史会被识别为目标路由并保持零写入。
-        let preview = manager.preview_custom(&home, &provider, &target)?;
+        let preview = manager.preview_provider(&home, &provider, &target, true)?;
         let pending_id = crate::begin_activation(
             &ledger,
             &crate::activation_for_provider(&provider, chrono::Utc::now().timestamp_millis()),

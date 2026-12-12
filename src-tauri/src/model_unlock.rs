@@ -49,6 +49,16 @@ const WAIT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// 避免高估模型上下文导致溢出。
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 const DEFAULT_REASONING_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+// 纯 API Key 环境可能没有 models_cache.json，且部分 Responses 中转只返回模型 ID。
+const ASTRA_63_REASONING_LEVELS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const MAX_MODEL_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 /// Codex CLI 的 `model_catalog_json` 要求 `base_instructions` 为字符串。
 /// 保持通用、不绑定具体模型（不写“based on GPT-5”），以适配软件更新。
@@ -184,14 +194,23 @@ fn build_provider_catalog(
             .or_else(|| cached_levels.get(slug))
             .cloned()
             .unwrap_or_else(|| {
-                DEFAULT_REASONING_LEVELS
-                    .iter()
-                    .map(|level| (*level).into())
-                    .collect()
+                let levels =
+                    if matches!(provider.api_type, crate::models::ProviderApiType::Responses)
+                        && matches!(slug, "gpt-6.3-astra" | "openai/gpt-6.3-astra")
+                    {
+                        ASTRA_63_REASONING_LEVELS
+                    } else {
+                        DEFAULT_REASONING_LEVELS
+                    };
+                levels.iter().map(|level| (*level).into()).collect()
             });
-        let default_reasoning_level = meta
-            .and_then(|meta| meta.default_reasoning_level.as_ref())
-            .filter(|effort| reasoning_levels.contains(effort))
+        let default_reasoning_level = reasoning_levels
+            .iter()
+            .find(|level| level.as_str() == "persistent")
+            .or_else(|| {
+                meta.and_then(|meta| meta.default_reasoning_level.as_ref())
+                    .filter(|effort| reasoning_levels.contains(effort))
+            })
             .or_else(|| {
                 reasoning_levels
                     .iter()
@@ -1059,6 +1078,70 @@ mod tests {
             assert_eq!(efforts(model), expected);
             assert_eq!(model.default_reasoning_level.as_deref(), Some("low"));
         }
+    }
+
+    #[test]
+    fn reasoning_persistent_works_without_an_official_login_for_known_responses_models() {
+        let p = provider_with_models(
+            "p",
+            "",
+            &[
+                "gpt-6.3-astra",
+                "openai/gpt-6.3-astra",
+                "gpt-6.3-astra-other",
+            ],
+        );
+        let catalog = test_catalog(&p);
+        assert_eq!(catalog.len(), 3);
+        for model in catalog {
+            if model.slug == "gpt-6.3-astra-other" {
+                assert_eq!(efforts(&model), DEFAULT_REASONING_LEVELS);
+                assert_eq!(model.default_reasoning_level.as_deref(), Some("low"));
+            } else {
+                assert_eq!(efforts(&model), ASTRA_63_REASONING_LEVELS);
+                assert_eq!(model.default_reasoning_level.as_deref(), Some("persistent"));
+            }
+            assert!(model.service_tiers.is_empty());
+        }
+    }
+
+    #[test]
+    fn reasoning_persistent_is_default_only_when_the_effective_catalog_supports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut p = provider_with_models("p", "", &["gpt-6.3-astra", "relay"]);
+        fs::write(
+            temp.path().join("models_cache.json"),
+            json!({"models": [
+                {"slug":"gpt-6.3-astra", "supported_reasoning_levels":["low","persistent"]},
+                {"slug":"relay", "supported_reasoning_levels":[{"effort":"high"},{"effort":"persistent"}]}
+            ]}).to_string(),
+        ).unwrap();
+        let cached = build_model_catalog_with_windows_for_provider(&p, temp.path());
+        assert_eq!(efforts(&cached[1]), ["high", "persistent"]);
+        assert_eq!(
+            cached[1].default_reasoning_level.as_deref(),
+            Some("persistent")
+        );
+        p.models_dev_meta.insert(
+            "gpt-6.3-astra".into(),
+            serde_json::from_value(json!({"supportedReasoningLevels":["low","high"]})).unwrap(),
+        );
+        p.models_dev_meta.insert(
+            "relay".into(),
+            serde_json::from_value(json!({
+                "supportedReasoningLevels":["persistent","medium"],
+                "defaultReasoningLevel":"medium"
+            }))
+            .unwrap(),
+        );
+        let catalog = build_model_catalog_with_windows_for_provider(&p, temp.path());
+        assert_eq!(efforts(&catalog[0]), ["low", "high"]);
+        assert_eq!(catalog[0].default_reasoning_level.as_deref(), Some("low"));
+        assert_eq!(efforts(&catalog[1]), ["persistent", "medium"]);
+        assert_eq!(
+            catalog[1].default_reasoning_level.as_deref(),
+            Some("persistent")
+        );
     }
 
     #[test]

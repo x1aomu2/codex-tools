@@ -1,6 +1,5 @@
 //! Opt-in protocol acceptance test using the installed Codex, never the user's CODEX_HOME.
-use super::{build_model_catalog_with_windows_for_provider, write_model_catalog};
-use crate::models::ProviderProfile;
+use crate::{chat_proxy::ActivationTarget, codex::ConfigManager, models::ProviderProfile};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -118,6 +117,19 @@ impl Drop for AppServer {
     }
 }
 
+// The previous turn's instructions can remain in the conversation history.
+fn latest_persistent_instruction(request: &Value) -> Option<&str> {
+    request["input"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|item| item["role"] == "developer")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .find(|text| text.starts_with("<persistent_mode>"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CODEX_BIN pointing to an installed Codex; uses only an isolated local mock"]
 async fn fast_mode_native_cli_sends_selected_tier_and_preserves_reasoning() {
@@ -174,6 +186,7 @@ async fn fast_mode_native_cli_sends_selected_tier_and_preserves_reasoning() {
     std::fs::create_dir_all(&cwd).unwrap();
     let provider: ProviderProfile = serde_json::from_value(json!({
         "id": "local-mock", "name": "Local mock", "baseUrl": format!("http://{address}/v1"),
+        "apiKey": "local-mock-key",
         "availableModels": ["relay-fast-test", "relay-priority-test"],
         "modelsDevMeta": {
             "relay-fast-test": {
@@ -182,29 +195,32 @@ async fn fast_mode_native_cli_sends_selected_tier_and_preserves_reasoning() {
             },
             "relay-priority-test": {
                 "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}],
-                "supportedReasoningLevels": ["low", "high"]
+                "supportedReasoningLevels": ["low", "high", "persistent"]
             }
         }
     }))
     .unwrap();
-    let catalog = build_model_catalog_with_windows_for_provider(&provider, &home);
-    write_model_catalog(&home, &catalog).unwrap();
-    let config = format!(
-        "model = \"relay-fast-test\"\nmodel_provider = \"custom\"\n\
-         model_catalog_json = \"model-catalogs/codex-tools.json\"\n\
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"relay-priority-test\"\n\
          service_tier = \"default\"\nmodel_reasoning_effort = \"high\"\n\
          approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n\
          [features]\nfast_mode = true\n\
-         [analytics]\nenabled = false\n\
-         [model_providers.custom]\nname = \"Local mock\"\nwire_api = \"responses\"\n\
-         requires_openai_auth = true\nbase_url = \"http://{address}/v1\"\n"
-    );
-    std::fs::write(home.join("config.toml"), &config).unwrap();
-    std::fs::write(
-        home.join("auth.json"),
-        r#"{"OPENAI_API_KEY":"local-mock-key"}"#,
+         [analytics]\nenabled = false\n",
     )
     .unwrap();
+    let manager = ConfigManager::default();
+    let target = ActivationTarget {
+        base_url: provider.base_url.clone(),
+        proxy_api_key: None,
+    };
+    let preview = manager
+        .preview_provider(&home, &provider, &target, true)
+        .unwrap();
+    manager.apply(&preview.operation_id).unwrap();
+    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let document = config.parse::<toml_edit::DocumentMut>().unwrap();
+    assert!(document.get("model_reasoning_effort").is_none());
     let mut client = AppServer::start(&binary, &home, &cwd);
     client.rpc(
         "initialize",
@@ -216,10 +232,11 @@ async fn fast_mode_native_cli_sends_selected_tier_and_preserves_reasoning() {
     client.send(json!({"method": "initialized"}));
     let models = client.rpc("model/list", json!({"includeHidden": true}));
     let cases = [
-        ("relay-fast-test", "fast"),
-        ("relay-priority-test", "priority"),
+        ("relay-priority-test", "priority", true),
+        ("relay-fast-test", "fast", false),
     ];
-    for (model_id, fast_tier) in cases {
+    let mut turn_count = 0;
+    for (model_id, fast_tier, supports_persistent) in cases {
         let model = models["data"]
             .as_array()
             .unwrap()
@@ -229,44 +246,75 @@ async fn fast_mode_native_cli_sends_selected_tier_and_preserves_reasoning() {
         assert_eq!(model["serviceTiers"][0]["id"], fast_tier, "{model}");
         assert_eq!(model["additionalSpeedTiers"], json!(["fast"]));
         assert_eq!(model["defaultServiceTier"], Value::Null);
-        let thread = client.rpc(
-            "thread/start",
-            json!({
-                "model": model_id, "cwd": cwd, "approvalPolicy": "never",
-                "sandbox": "read-only", "ephemeral": true
-            }),
+        assert_eq!(
+            model["supportedReasoningEfforts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|level| level["reasoningEffort"] == "persistent"),
+            supports_persistent
         );
-        for tier in [fast_tier, "default"] {
+        let mut start = json!({
+            "cwd": cwd, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true
+        });
+        let mut turns = Vec::new();
+        if supports_persistent {
+            assert_eq!(model["defaultReasoningEffort"], "persistent");
+            turns.push(("default", None));
+        } else {
+            start["model"] = json!(model_id);
+        }
+        let thread = client.rpc("thread/start", start);
+        assert_eq!(thread["model"], model_id);
+        turns.extend([(fast_tier, Some("high")), ("default", Some("high"))]);
+        if supports_persistent {
+            turns.extend([("default", Some("persistent")), ("default", Some("high"))]);
+        }
+        let mut was_persistent = false;
+        for (tier, effort) in turns {
             // Per-turn selection must not use the legacy, persistent serviceTier override.
-            let turn = client.rpc(
-                "turn/start",
-                json!({
-                    "threadId": thread["thread"]["id"], "serviceTierForTurn": tier, "effort": "high",
-                    "input": [{"type": "text", "text": "Reply OK without using tools."}]
-                }),
-            );
+            let mut params = json!({
+                "threadId": thread["thread"]["id"], "serviceTierForTurn": tier,
+                "input": [{"type": "text", "text": "Reply OK without using tools."}]
+            });
+            if let Some(effort) = effort {
+                params["effort"] = json!(effort);
+            }
+            let turn = client.rpc("turn/start", params);
             client.completed(turn["turn"]["id"].as_str().unwrap());
+            turn_count += 1;
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), turn_count, "one upstream request per turn");
+            let request = requests.last().unwrap();
+            assert_eq!(request["model"], model_id);
+            if tier == "default" {
+                assert!(
+                    request
+                        .get("service_tier")
+                        .is_none_or(|tier| tier.is_null() || tier == "default"),
+                    "standard mode must not send a fast tier"
+                );
+            } else {
+                assert_eq!(request["service_tier"], fast_tier);
+            }
+            let persistent = effort.is_none() || effort == Some("persistent");
+            if persistent {
+                assert_eq!(request["reasoning"]["effort"], "disabled");
+                assert!(latest_persistent_instruction(request).is_some());
+            } else {
+                assert_eq!(request["reasoning"]["effort"], "high");
+                if was_persistent {
+                    assert!(
+                        latest_persistent_instruction(request)
+                            .is_some_and(|text| text.contains("no longer apply"))
+                    );
+                }
+            }
+            was_persistent = persistent;
         }
     }
     drop(client);
     server.abort();
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 4, "one upstream request per turn");
-    for (index, (model_id, fast_tier)) in cases.iter().enumerate() {
-        let pair = &requests[index * 2..index * 2 + 2];
-        assert_eq!(pair[0]["service_tier"], *fast_tier);
-        assert!(
-            pair[1]
-                .get("service_tier")
-                .is_none_or(|tier| tier.is_null() || tier == "default"),
-            "standard mode must not send a fast tier: {}",
-            pair[1]
-        );
-        for request in pair {
-            assert_eq!(request["model"], *model_id);
-            assert_eq!(request["reasoning"]["effort"], "high");
-        }
-    }
     assert_eq!(
         std::fs::read_to_string(home.join("config.toml")).unwrap(),
         config
