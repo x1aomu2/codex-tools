@@ -63,6 +63,30 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
+it("自定义时间在切换汇总方式和扫描时保持不变", async () => {
+  const period = {
+    startAtMs: new Date(2026, 0, 2, 9, 15).getTime(),
+    endAtMs: new Date(2026, 0, 2, 10, 31).getTime(),
+  }
+  const props = {
+    refreshRevision: 0,
+    providers: [],
+    onRefresh: vi.fn(),
+    period,
+  }
+  const page = render(<UsagePage {...props} groupBy="model" />)
+  expect(await screen.findByText(/09:15 – 10:30/)).toBeDefined()
+  expect(callMock).toHaveBeenCalledWith("usage_get_overview", {
+    query: { range: period, groupBy: "model" },
+  })
+  page.rerender(<UsagePage {...props} groupBy="account" />)
+  const query = { range: period, groupBy: "account" }
+  fireEvent.click(await screen.findByRole("button", { name: "扫描" }))
+  expect(callMock).toHaveBeenCalledWith("usage_get_overview", { query })
+  expect(callMock).toHaveBeenCalledWith("usage_refresh", { query })
+  await screen.findByText("用量趋势")
+})
+
 const fast: SubscriptionUsageRow = {
   key: "fast",
   accountId: "work",
@@ -93,7 +117,7 @@ it("没有确认的官方订阅行时保留原有费用视图，不从常规用�
   render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy="model"
       providers={[]}
       onRefresh={vi.fn()}
@@ -133,7 +157,7 @@ async function renderUsage(
   render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy={groupBy}
       providers={[]}
       onRefresh={vi.fn()}
@@ -271,7 +295,7 @@ it.each([null, 125_000])(
     render(
       <UsagePage
         refreshRevision={0}
-        days={7}
+        period={7}
         groupBy="model"
         providers={[]}
         onRefresh={vi.fn()}
@@ -298,7 +322,7 @@ it("读取缓存期间退出用量页，不再启动价格同步", async () => {
   const page = render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy="model"
       providers={[]}
       onRefresh={vi.fn()}
@@ -339,7 +363,7 @@ it("API 价目失败时仍展示订阅价同步结果，手动重试不会重复
   render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy="model"
       providers={[]}
       onRefresh={vi.fn()}
@@ -388,7 +412,7 @@ it("价目哈希相同时，自动和手动同步仅在重算费用后刷新概�
   render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy="model"
       providers={[]}
       onRefresh={vi.fn()}
@@ -425,7 +449,7 @@ it("删除规则先确认历史重算范围，取消不写入，确认只提交�
   render(
     <UsagePage
       refreshRevision={0}
-      days={7}
+      period={7}
       groupBy="model"
       providers={[]}
       onRefresh={vi.fn()}

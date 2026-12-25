@@ -1,4 +1,5 @@
 import type { Command } from "@/lib/ipc"
+import { isSingleDay } from "@/lib/format"
 import { sameHttpOrigin } from "@/lib/utils"
 import type {
   AccountQuota,
@@ -26,6 +27,7 @@ import type {
   SettingsOverview,
   SupportDiagnostics,
   UsageOverview,
+  UsageQuery,
 } from "@/types"
 
 const mockEmptyConnections =
@@ -398,8 +400,24 @@ export async function mockCall(
         officialAccounts: mockAccounts,
       }) satisfies ProviderOverview
     case "usage_get_overview":
-    case "usage_refresh":
-      return mockUsage
+    case "usage_refresh": {
+      const range = (args as { query?: UsageQuery } | undefined)?.query?.range
+      if (!range) return mockUsage
+      const hourly = isSingleDay(range)
+      const cursor = new Date(range.startAtMs)
+      if (hourly) cursor.setMinutes(0, 0, 0)
+      else cursor.setHours(0, 0, 0, 0)
+      const trendPoints = []
+      while (cursor.getTime() < range.endAtMs) {
+        trendPoints.push({
+          ...mockTrend[trendPoints.length % mockTrend.length]!,
+          dayStartMs: cursor.getTime(),
+        })
+        if (hourly) cursor.setTime(cursor.getTime() + 3_600_000)
+        else cursor.setDate(cursor.getDate() + 1)
+      }
+      return { ...mockUsage, range, trendPoints }
+    }
     case "usage_get_trend":
       return { range: mockUsage.range, points: mockTrend }
     case "sessions_list": {

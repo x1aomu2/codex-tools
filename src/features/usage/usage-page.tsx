@@ -70,7 +70,7 @@ import {
   formatRange,
   formatTokens,
   formatUsd,
-  todayRange,
+  isSingleDay,
 } from "@/lib/format"
 import {
   tokenTickFormatter,
@@ -90,6 +90,7 @@ import type {
   UsageRow,
 } from "@/types"
 
+import { periodRange, type UsagePeriod } from "./period"
 import { PricingEditor } from "./pricing-editor-dialog"
 import {
   billingModeLabel,
@@ -126,14 +127,14 @@ function officialPricingCatalogChanged(
 
 export function UsagePage({
   refreshRevision,
-  days,
+  period,
   groupBy,
   onRefresh,
   providers,
 }: {
   refreshRevision: number
   onRefresh: () => void
-  days: number
+  period: UsagePeriod
   groupBy: UsageGroupBy
   providers: Provider[]
 }) {
@@ -168,10 +169,9 @@ export function UsagePage({
   }, [overviewRequestGate])
 
   const today = useToday()
-  const query = useMemo(
-    () => ({ range: todayRange(days, today), groupBy }),
-    [days, groupBy, today]
-  )
+  const range = useMemo(() => periodRange(period, today), [period, today])
+  const query = useMemo(() => ({ range, groupBy }), [range, groupBy])
+  const hourly = isSingleDay(range)
   const activeQuery = useRef(query)
   useEffect(() => {
     activeQuery.current = query
@@ -407,8 +407,8 @@ export function UsagePage({
   }
 
   const points = useMemo(
-    () => trendPointsToSeries(overview?.trendPoints ?? [], days === 1),
-    [days, overview]
+    () => trendPointsToSeries(overview?.trendPoints ?? [], hourly),
+    [hourly, overview]
   )
   const cacheRows = useMemo(
     () =>
@@ -486,15 +486,15 @@ export function UsagePage({
         </Alert>
       )}
       <Card size="sm" className="shrink-0">
-        <CardHeader className="border-b">
+        <CardHeader className="flex flex-wrap items-center gap-x-3 border-b">
           <CardTitle>用量趋势</CardTitle>
-          <CardDescription>
+          <CardDescription className="text-xs tabular-nums">
             {formatRange(overview.range)} ·{" "}
             {overview.lastRefreshedAtMs
               ? `扫描于 ${formatDate(overview.lastRefreshedAtMs, true)}`
               : "尚未扫描"}
           </CardDescription>
-          <CardAction>
+          <CardAction className="ml-auto">
             <Button
               size="sm"
               variant="outline"
@@ -513,23 +513,29 @@ export function UsagePage({
         <CardContent className="flex flex-col gap-3">
           <ChartContainer
             config={usageChartConfig}
-            className="aspect-auto h-28 w-full"
-            initialDimension={{ width: 600, height: 112 }}
+            className="aspect-auto h-32 w-full tabular-nums"
+            initialDimension={{ width: 600, height: 128 }}
           >
             <LineChart
               data={points}
-              margin={{ left: 4, right: 20, top: 4, bottom: 0 }}
+              margin={{ left: 0, right: 22, top: 8, bottom: 0 }}
             >
               <CartesianGrid vertical={false} strokeDasharray="4 4" />
               <XAxis
                 dataKey="date"
                 tickLine={false}
                 axisLine={false}
-                interval={days === 1 ? "preserveStartEnd" : 0}
-                minTickGap={days === 1 ? 24 : 0}
+                tickMargin={6}
+                interval="preserveStartEnd"
+                minTickGap={32}
+                tickFormatter={
+                  hourly ? (label: string) => label.slice(-5) : undefined
+                }
               />
               <YAxis
                 width={56}
+                tickCount={3}
+                interval="preserveStartEnd"
                 tickLine={false}
                 axisLine={false}
                 tickMargin={8}
@@ -545,14 +551,14 @@ export function UsagePage({
                 type="linear"
                 stroke="var(--color-input)"
                 strokeWidth={2}
-                dot={false}
+                dot={points.length === 1}
               />
               <Line
                 dataKey="output"
                 type="linear"
                 stroke="var(--color-output)"
                 strokeWidth={2}
-                dot={false}
+                dot={points.length === 1}
               />
               <Line
                 dataKey="cache"
@@ -560,7 +566,7 @@ export function UsagePage({
                 stroke="var(--color-cache)"
                 strokeWidth={1.75}
                 strokeDasharray="5 4"
-                dot={false}
+                dot={points.length === 1}
               />
             </LineChart>
           </ChartContainer>

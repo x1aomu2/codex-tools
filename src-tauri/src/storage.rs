@@ -2663,18 +2663,82 @@ pub(crate) fn atomic_write_if_unchanged(
             Ok(_) | Err(_) => Ok(ConditionalWrite::Changed),
         };
     }
-    #[cfg(target_os = "macos")]
-    {
-        if !fs::read(path).is_ok_and(|current| current == expected) {
-            return Ok(ConditionalWrite::Changed);
+    conditional_write_with(
+        path,
+        FileCheck::Bytes(expected),
+        FileCheck::Bytes(bytes),
+        |file| {
+            file.write_all(bytes)?;
+            Ok(())
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FileCheck<'a> {
+    Bytes(&'a [u8]),
+    Sha256(&'a str),
+}
+
+impl FileCheck<'_> {
+    fn matches(self, mut file: &fs::File) -> std::io::Result<bool> {
+        use std::io::Read;
+        match self {
+            Self::Sha256(expected) => Ok(sha256_reader(file)? == expected),
+            Self::Bytes(expected) => {
+                if file.metadata()?.len() != expected.len() as u64 {
+                    return Ok(false);
+                }
+                let mut buffer = [0_u8; 64 * 1024];
+                for chunk in expected.chunks(buffer.len()) {
+                    file.read_exact(&mut buffer[..chunk.len()])?;
+                    if &buffer[..chunk.len()] != chunk {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
-        let temporary = write_temporary(path, bytes)?;
-        rollout_exchange::replace(path, &temporary, expected, bytes)
     }
+
+    #[cfg(any(not(windows), test))]
+    fn matches_path(self, path: &Path) -> std::io::Result<bool> {
+        self.matches(&fs::File::open(path)?)
+    }
+}
+
+pub(crate) fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut reader, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) fn conditional_write_with(
+    path: &Path,
+    expected: FileCheck<'_>,
+    replacement: FileCheck<'_>,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<ConditionalWrite> {
+    let staged = write_temporary_with(path, write)?;
+    conditional_publish(path, staged, expected, replacement)
+}
+
+pub(crate) fn conditional_publish(
+    path: &Path,
+    staged: PathBuf,
+    expected: FileCheck<'_>,
+    replacement: FileCheck<'_>,
+) -> anyhow::Result<ConditionalWrite> {
     #[cfg(windows)]
     {
-        let written =
-            conditional_replace_windows(path, expected, bytes, replace_with_backup_windows)?;
+        let written = conditional_replace_windows(
+            path,
+            &staged,
+            expected,
+            replacement,
+            replace_with_backup_windows,
+        )?;
         Ok(if written {
             ConditionalWrite::Written {
                 retained: None,
@@ -2684,24 +2748,25 @@ pub(crate) fn atomic_write_if_unchanged(
             ConditionalWrite::Changed
         })
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    conditional_replace(path, expected, bytes)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn conditional_replace(
-    path: &Path,
-    expected: &[u8],
-    bytes: &[u8],
-) -> anyhow::Result<ConditionalWrite> {
-    if !fs::read(path).is_ok_and(|current| current == expected) {
-        return Ok(ConditionalWrite::Changed);
+    #[cfg(not(windows))]
+    {
+        if !expected.matches_path(path).unwrap_or(false) {
+            let _ = fs::remove_file(staged);
+            return Ok(ConditionalWrite::Changed);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            rollout_exchange::replace(path, &staged, expected, replacement)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = replacement;
+            Ok(ConditionalWrite::Written {
+                retained: None,
+                publication: publish_temporary(&staged, path)?,
+            })
+        }
     }
-    let publication = publish_temporary(&write_temporary(path, bytes)?, path)?;
-    Ok(ConditionalWrite::Written {
-        retained: None,
-        publication,
-    })
 }
 
 #[cfg(windows)]
@@ -2716,37 +2781,24 @@ fn open_windows_without_writers(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn locked_windows_file_if_unchanged(path: &Path, expected: &[u8]) -> Option<fs::File> {
-    use std::io::Read;
-
-    let mut file = open_windows_without_writers(path).ok()?;
-    if file.metadata().ok()?.len() != expected.len() as u64 {
-        return None;
-    }
-    let mut buffer = [0_u8; 64 * 1024];
-    for expected_chunk in expected.chunks(buffer.len()) {
-        let chunk = &mut buffer[..expected_chunk.len()];
-        file.read_exact(chunk).ok()?;
-        if chunk != expected_chunk {
-            return None;
-        }
-    }
-    Some(file)
+fn locked_windows_file_if_unchanged(path: &Path, expected: FileCheck<'_>) -> Option<fs::File> {
+    let file = open_windows_without_writers(path).ok()?;
+    expected.matches(&file).ok()?.then_some(file)
 }
 
 #[cfg(windows)]
 fn conditional_replace_windows(
     path: &Path,
-    expected: &[u8],
-    bytes: &[u8],
+    staged: &Path,
+    expected: FileCheck<'_>,
+    bytes: FileCheck<'_>,
     mut replace: impl FnMut(&Path, &Path) -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<bool> {
-    let staged = write_temporary(path, bytes)?;
     let Some(_original) = locked_windows_file_if_unchanged(path, expected) else {
         let _ = fs::remove_file(staged);
         return Ok(false);
     };
-    let backup = match replace(&staged, path) {
+    let backup = match replace(staged, path) {
         Ok(backup) => backup,
         Err(error) => {
             let _ = fs::remove_file(staged);
@@ -2793,13 +2845,20 @@ fn temporary_path(path: &Path) -> PathBuf {
 }
 
 fn write_temporary(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    write_temporary_with(path, |file| Ok(file.write_all(bytes)?))
+}
+
+pub(crate) fn write_temporary_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
     let temporary = temporary_path(path);
     let mut file = create_private_file(&temporary)?;
-    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
+    let staged = write(&mut file).and_then(|()| Ok(file.sync_all()?));
     drop(file);
     if let Err(error) = staged {
         let _ = fs::remove_file(&temporary);
-        return Err(error.into());
+        return Err(error);
     }
     Ok(temporary)
 }
@@ -2814,7 +2873,7 @@ fn publish_temporary(temporary: &Path, path: &Path) -> anyhow::Result<FilePublic
     )))
 }
 
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -5289,8 +5348,12 @@ mod tests {
             let candidate = temp.path().join("candidate.jsonl");
             fs::write(&live, b"original").unwrap();
             let mut calls = 0;
-            let result =
-                conditional_replace_windows(&live, b"original", b"candidate", |source, target| {
+            let result = conditional_replace_windows(
+                &live,
+                &write_temporary(&live, b"candidate").unwrap(),
+                FileCheck::Bytes(b"original"),
+                FileCheck::Bytes(b"candidate"),
+                |source, target| {
                     calls += 1;
                     if calls == 1 {
                         fs::rename(target, &previous)?;
@@ -5300,7 +5363,8 @@ mod tests {
                         fs::write(target, b"another external edit")?;
                     }
                     replace_with_backup_windows(source, target)
-                });
+                },
+            );
             assert_eq!(calls, 2);
             assert_eq!(fs::read(&previous).unwrap(), b"original");
             assert_eq!(fs::read(&live).unwrap(), b"external edit");

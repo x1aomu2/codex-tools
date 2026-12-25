@@ -2,7 +2,8 @@ use crate::{
     models::{AppError, DatabaseScan, RepairResult, RepairScan, RepairTarget, SessionSummary},
     platform,
     storage::{
-        ConditionalWrite, UnfinishedFilePublication, atomic_write, atomic_write_if_unchanged,
+        ConditionalWrite, FileCheck, UnfinishedFilePublication, atomic_write, conditional_publish,
+        conditional_write_with, sha256_reader, write_temporary_with,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup};
@@ -12,16 +13,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, Read},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 const MAX_ROLLOUT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_REPAIR_ROLLOUT_BYTES: u64 = 256 * 1024 * 1024;
-// Each planner can hold both the original and repaired rollout. Keep the cap
-// stricter than available_parallelism so preflight memory remains predictable.
+// Bound a single JSON value, never the entire session. Invalid or unusually
+// large records must fail preflight rather than leave partially routed history.
+const MAX_REPAIR_RECORD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REPAIR_WORKERS: usize = 4;
 const MAX_REPAIR_WARNINGS: usize = 100;
 const MAX_WARNING_CHARS: usize = 1_000;
@@ -792,11 +793,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 else {
                     continue;
                 };
-                let current = fs::read(path)?;
-                if file_sha256_bytes(&current) != *original_sha256 {
-                    anyhow::bail!("Codex 正在更新会话 {}，切换已终止并回滚。", path.display());
-                }
-                backup.add_bytes(path, &current)?;
+                backup.add_rollout(path, original_sha256)?;
                 backed_paths.insert(path.clone());
                 #[cfg(test)]
                 run_repair_test_hook(&mut test_hook, RepairTestStage::AfterBackup(path.clone()))?;
@@ -840,15 +837,8 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 }
                 for logical_plan in &recovery_plans {
                     for plan in &logical_plan.rollouts {
-                        let current = fs::read(&plan.path)?;
-                        if file_sha256_bytes(&current) != plan.original_sha256 {
-                            anyhow::bail!(
-                                "Codex 正在更新会话 {}，历史恢复已终止并回滚。",
-                                plan.path.display()
-                            );
-                        }
                         if backed_paths.insert(plan.path.clone()) {
-                            backup.add_bytes(&plan.path, &current)?;
+                            backup.add_rollout(&plan.path, &plan.original_sha256)?;
                             #[cfg(test)]
                             run_repair_test_hook(
                                 &mut test_hook,
@@ -873,23 +863,36 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 if !may_write()? {
                     anyhow::bail!("Codex 已重新运行或修复目标已变化，切换已终止并回滚。");
                 }
-                let analysis = analyze_rollout_metadata_in_place(&path, target_provider)?;
-                let Some(write) = analysis.write else {
-                    anyhow::bail!("Codex 正在更新会话 {}，切换已终止并回滚。", path.display());
-                };
-                if write.original_sha256 != original_sha256
-                    || file_sha256_bytes(&write.repaired) != repaired_sha256
-                    || write.meta_count != meta_count
-                    || analysis.session_meta_count != session_meta_count
-                {
-                    anyhow::bail!("Codex 正在更新会话 {}，切换已终止并回滚。", path.display());
-                }
                 let changed = atomic_write_if_unchanged_and_track(
                     &path,
-                    &write.original,
-                    &write.repaired,
+                    &original_sha256,
+                    &repaired_sha256,
                     &mut written_paths,
                     &mut retained_rollouts,
+                    |output| {
+                        let analysis = analyze_rollout_metadata_in_place(
+                            &path,
+                            target_provider,
+                            BufWriter::new(output),
+                        )?;
+                        let Some(write) = analysis.write else {
+                            anyhow::bail!(
+                                "Codex 正在更新会话 {}，切换已终止并回滚。",
+                                path.display()
+                            );
+                        };
+                        if write.original_sha256 != original_sha256
+                            || write.repaired_sha256 != repaired_sha256
+                            || write.meta_count != meta_count
+                            || analysis.session_meta_count != session_meta_count
+                        {
+                            anyhow::bail!(
+                                "Codex 正在更新会话 {}，切换已终止并回滚。",
+                                path.display()
+                            );
+                        }
+                        Ok(())
+                    },
                 )?;
                 if !changed {
                     anyhow::bail!("Codex 正在更新会话 {}，切换已终止并回滚。", path.display());
@@ -953,13 +956,22 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                                 "Codex 已重新运行或修复目标已变化，历史恢复已终止并回滚。"
                             );
                         }
-                        let current = fs::read(&plan.path)?;
                         let expected = expected_rollout(&written_paths, plan);
-                        verify_current_bytes(&current, expected, &plan.path)?;
-                        let legacy =
-                            mark_rollout_history_legacy(&current, &plan.logical_thread_id)?;
-                        plan.path = stage.join(plan.path.strip_prefix(codex_home)?);
-                        atomic_write(&plan.path, &legacy)?;
+                        let staged = stage.join(plan.path.strip_prefix(codex_home)?);
+                        fs::create_dir_all(staged.parent().expect("staged rollout has parent"))?;
+                        let output = crate::storage::create_private_file(&staged)?;
+                        let hash = mark_rollout_history_legacy(
+                            rollout_reader(&plan.path)?,
+                            &plan.logical_thread_id,
+                            BufWriter::new(&output),
+                        )?;
+                        anyhow::ensure!(
+                            hash == expected,
+                            "会话 {} 已被其他写入修改，已保留当前内容。",
+                            plan.path.display()
+                        );
+                        output.sync_all()?;
+                        plan.path = staged;
                     }
                 }
                 let original_paths =
@@ -1007,18 +1019,15 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     if !may_write()? {
                         anyhow::bail!("修复目标已变化，历史恢复已终止。");
                     }
-                    let current = fs::read(&live.path)?;
-                    verify_current_bytes(
-                        &current,
-                        expected_rollout(&written_paths, live),
-                        &live.path,
-                    )?;
+                    let expected = expected_rollout(&written_paths, live).to_owned();
+                    let replacement = file_sha256(&staged.path)?;
                     if !atomic_write_if_unchanged_and_track(
                         &live.path,
-                        &current,
-                        &fs::read(&staged.path)?,
+                        &expected,
+                        &replacement,
                         &mut written_paths,
                         &mut retained_rollouts,
+                        |output| copy_rollout(&staged.path, output, &replacement),
                     )? {
                         anyhow::bail!("会话 {} 在迁移期间发生变化。", live.path.display());
                     }
@@ -1212,37 +1221,39 @@ fn expected_rollout<'a>(
     }
 }
 
-fn verify_current_bytes(bytes: &[u8], expected: &str, path: &Path) -> anyhow::Result<()> {
-    if file_sha256_bytes(bytes) != expected {
-        anyhow::bail!("会话 {} 已被其他写入修改，已保留当前内容。", path.display());
-    }
-    Ok(())
-}
-
 fn atomic_write_if_unchanged_and_track(
     path: &Path,
-    expected: &[u8],
-    replacement: &[u8],
+    expected: &str,
+    replacement: &str,
     written_paths: &mut HashMap<PathBuf, RepairWrite>,
     retained_rollouts: &mut Vec<(PathBuf, String)>,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
+    // A failed transform has not touched the live file. In particular, an
+    // external edit detected here must never be counted as our own write.
+    let staged = write_temporary_with(path, write)?;
     let written = track_atomic_write_result(path, expected, replacement, written_paths, || {
-        atomic_write_if_unchanged(path, expected, replacement)
+        conditional_publish(
+            path,
+            staged,
+            FileCheck::Sha256(expected),
+            FileCheck::Sha256(replacement),
+        )
     })?;
     if let ConditionalWrite::Written {
         retained: Some(retained),
         ..
     } = &written
     {
-        retained_rollouts.push((retained.clone(), file_sha256_bytes(expected)));
+        retained_rollouts.push((retained.clone(), expected.to_owned()));
     }
     Ok(written.confirm_publication(path))
 }
 
 fn track_atomic_write_result(
     path: &Path,
-    expected: &[u8],
-    replacement: &[u8],
+    expected: &str,
+    replacement: &str,
     written_paths: &mut HashMap<PathBuf, RepairWrite>,
     write: impl FnOnce() -> anyhow::Result<ConditionalWrite>,
 ) -> anyhow::Result<ConditionalWrite> {
@@ -1250,11 +1261,11 @@ fn track_atomic_write_result(
     // An error can follow a successful rename. Keep the backup if the original is
     // gone, even if a later append already changed the replacement again.
     if result.as_ref().is_ok_and(ConditionalWrite::written)
-        || (result.is_err() && !fs::read(path).is_ok_and(|current| current == expected))
+        || (result.is_err() && !file_sha256(path).is_ok_and(|current| current == expected))
     {
         written_paths.insert(
             path.to_owned(),
-            RepairWrite::Rollout(file_sha256_bytes(replacement)),
+            RepairWrite::Rollout(replacement.to_owned()),
         );
     }
     result
@@ -1330,19 +1341,31 @@ fn rollout_prefix_sha256(path: &Path) -> Option<String> {
 }
 
 fn file_sha256(path: &Path) -> anyhow::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(sha256_reader(fs::File::open(path)?)?)
 }
 
+fn copy_rollout(path: &Path, output: &mut fs::File, expected: &str) -> anyhow::Result<()> {
+    let mut input = BufReader::with_capacity(128 * 1024, fs::File::open(path)?);
+    let mut hash = Sha256::new();
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        output.write_all(buf)?;
+        hash.update(buf);
+        let len = buf.len();
+        input.consume(len);
+    }
+    anyhow::ensure!(
+        format!("{:x}", hash.finalize()) == expected,
+        "Codex 正在更新会话 {}，已终止操作。",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 fn file_sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -1378,6 +1401,8 @@ struct HistoryPosition {
 
 #[derive(Clone, Debug)]
 struct RolloutRecoveryInfo {
+    original_sha256: String,
+    semantic_sha256: String,
     logical_thread_id: String,
     rollout_id: String,
     history_mode: Option<String>,
@@ -1429,8 +1454,10 @@ fn preflight_paginated_history_recovery(
     // 证据；不能把缺省 history_mode 一律当作 legacy。
     let mut forced_evidence = HashMap::new();
     for path in force_recovery_rollouts {
-        let original = fs::read(path)?;
-        forced_evidence.insert(path.clone(), forced_pagination_evidence(&original)?);
+        forced_evidence.insert(
+            path.clone(),
+            forced_pagination_evidence(rollout_reader(path)?)?,
+        );
     }
     if !force_recovery_rollouts.is_empty() {
         ensure_migration_uses_backed_up_databases(codex_home)?;
@@ -1485,7 +1512,7 @@ fn preflight_paginated_history_recovery(
     let forced_logical_thread_ids = force_recovery_rollouts
         .iter()
         .map(|path| {
-            rollout_metadata_summary(&fs::read(path)?).map(|summary| summary.logical_thread_id)
+            rollout_metadata_summary(rollout_reader(path)?).map(|summary| summary.logical_thread_id)
         })
         .collect::<anyhow::Result<HashSet<_>>>()?;
 
@@ -1536,8 +1563,7 @@ fn preflight_paginated_history_recovery(
         if !scope.rollout_is_eligible(path) {
             continue;
         }
-        let original = fs::read(path)?;
-        let summary = rollout_metadata_summary(&original)?;
+        let summary = rollout_metadata_summary(rollout_reader(path)?)?;
         if !scope.eligible.contains(&summary.logical_thread_id) {
             continue;
         }
@@ -1593,7 +1619,7 @@ fn preflight_paginated_history_recovery(
         {
             continue;
         }
-        let info = rollout_recovery_info(path, &original)
+        let info = rollout_recovery_info(path, rollout_reader(path)?)
             .map_err(|error| anyhow::anyhow!("rollout {}：{error}", path.display()))?;
         if info.is_subagent != summary.is_subagent
             || info.logical_thread_id != summary.logical_thread_id
@@ -1634,8 +1660,8 @@ fn preflight_paginated_history_recovery(
                     logical_thread_id: info.logical_thread_id.clone(),
                     rollout_id: info.rollout_id.clone(),
                     path: path.clone(),
-                    original_sha256: file_sha256_bytes(&original),
-                    semantic_sha256: rollout_semantic_sha256(&original)?,
+                    original_sha256: info.original_sha256.clone(),
+                    semantic_sha256: info.semantic_sha256.clone(),
                     recovery_reason,
                 },
                 info,
@@ -1677,8 +1703,9 @@ fn preflight_paginated_history_recovery(
     Ok(plans)
 }
 
-fn rollout_metadata_summary(original: &[u8]) -> anyhow::Result<RolloutMetadataSummary> {
-    for segment in original.split_inclusive(|byte| *byte == b'\n') {
+fn rollout_metadata_summary(original: impl BufRead) -> anyhow::Result<RolloutMetadataSummary> {
+    let mut lines = RolloutLines::new(original);
+    while let Some(segment) = lines.next()? {
         let line = segment.strip_suffix(b"\n").unwrap_or(segment);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -1711,8 +1738,9 @@ fn rollout_metadata_summary(original: &[u8]) -> anyhow::Result<RolloutMetadataSu
     anyhow::bail!("未找到可验证的 session_meta.id")
 }
 
-fn forced_pagination_evidence(original: &[u8]) -> anyhow::Result<ForcedPaginationEvidence> {
-    for segment in original.split_inclusive(|byte| *byte == b'\n') {
+fn forced_pagination_evidence(original: impl BufRead) -> anyhow::Result<ForcedPaginationEvidence> {
+    let mut lines = RolloutLines::new(original);
+    while let Some(segment) = lines.next()? {
         let line = segment.strip_suffix(b"\n").unwrap_or(segment);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -1752,7 +1780,10 @@ fn history_connection_has_projection_evidence(history: &Connection) -> anyhow::R
     Ok(count > 0)
 }
 
-fn rollout_recovery_info(path: &Path, original: &[u8]) -> anyhow::Result<RolloutRecoveryInfo> {
+fn rollout_recovery_info(
+    path: &Path,
+    original: impl BufRead,
+) -> anyhow::Result<RolloutRecoveryInfo> {
     let (path_logical_thread_id, rollout_id) = rollout_ids_from_path(path)?;
     let mut metadata_thread_id = None;
     let mut history_mode = None;
@@ -1767,7 +1798,11 @@ fn rollout_recovery_info(path: &Path, original: &[u8]) -> anyhow::Result<Rollout
     let mut record_start_offsets = BTreeMap::new();
     let mut record_end_offsets = BTreeMap::new();
     let mut byte_offset = 0_u64;
-    for segment in original.split_inclusive(|byte| *byte == b'\n') {
+    let mut lines = RolloutLines::new(original);
+    let mut digest = Sha256::new();
+    let mut semantic = Sha256::new();
+    while let Some(segment) = lines.next()? {
+        digest.update(segment);
         let record_start = byte_offset;
         byte_offset = byte_offset
             .checked_add(u64::try_from(segment.len())?)
@@ -1805,13 +1840,10 @@ fn rollout_recovery_info(path: &Path, original: &[u8]) -> anyhow::Result<Rollout
         record_start_offsets.insert(ordinal, record_start);
         record_end_offsets.insert(ordinal, byte_offset);
         match record.get("type").and_then(Value::as_str) {
-            Some("session_meta") => {
+            Some("session_meta") if !saw_primary_session_meta => {
                 // 官方 fork/subagent rollout 可能把父会话的 session_meta 作为第
                 // 二条及后续历史记录带入。只有首条 session_meta 描述当前物理文件；
                 // 后续记录仍参与 ordinal/字节边界，但不能覆盖当前文件的身份和 lineage。
-                if saw_primary_session_meta {
-                    continue;
-                }
                 saw_primary_session_meta = true;
                 metadata_thread_id = Some(
                     record
@@ -1857,6 +1889,7 @@ fn rollout_recovery_info(path: &Path, original: &[u8]) -> anyhow::Result<Rollout
             }
             _ => {}
         }
+        hash_semantic_record(&mut semantic, record)?;
     }
     let logical_thread_id =
         metadata_thread_id.ok_or_else(|| anyhow::anyhow!("未找到可验证的 session_meta.id"))?;
@@ -1864,6 +1897,8 @@ fn rollout_recovery_info(path: &Path, original: &[u8]) -> anyhow::Result<Rollout
         anyhow::bail!("rollout 文件名 logical ID 与 session_meta.id 不一致，拒绝猜测物理 ID");
     }
     Ok(RolloutRecoveryInfo {
+        original_sha256: format!("{:x}", digest.finalize()),
+        semantic_sha256: format!("{:x}", semantic.finalize()),
         logical_thread_id,
         rollout_id,
         history_mode,
@@ -2197,13 +2232,16 @@ fn paginated_projection_is_valid(
 }
 
 fn mark_rollout_history_legacy(
-    original: &[u8],
+    original: impl BufRead,
     expected_thread_id: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let text = std::str::from_utf8(original)?;
-    let mut output = String::with_capacity(text.len());
+    mut output: impl Write,
+) -> anyhow::Result<String> {
+    let mut lines = RolloutLines::new(original);
+    let mut digest = Sha256::new();
     let mut changed = false;
-    for segment in text.split_inclusive('\n') {
+    while let Some(bytes) = lines.next()? {
+        digest.update(bytes);
+        let segment = std::str::from_utf8(bytes)?;
         let (line, ending) = segment.strip_suffix('\n').map_or((segment, ""), |line| {
             (
                 line.strip_suffix('\r').unwrap_or(line),
@@ -2227,17 +2265,18 @@ fn mark_rollout_history_legacy(
                 anyhow::bail!("会话不是可恢复的 paginated 历史");
             }
             payload.insert("history_mode".into(), Value::String("legacy".into()));
-            output.push_str(&serde_json::to_string(&record)?);
-            output.push_str(ending);
+            serde_json::to_writer(&mut output, &record)?;
+            output.write_all(ending.as_bytes())?;
             changed = true;
         } else {
-            output.push_str(segment);
+            output.write_all(bytes)?;
         }
     }
     if !changed {
         anyhow::bail!("未找到可恢复的 session_meta.history_mode");
     }
-    Ok(output.into_bytes())
+    output.flush()?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn mark_database_history_legacy(
@@ -2511,8 +2550,7 @@ fn verify_paginated_history_recovery(
             );
         }
         for plan in &logical_plan.rollouts {
-            let bytes = fs::read(&plan.path)?;
-            let info = rollout_recovery_info(&plan.path, &bytes)?;
+            let info = rollout_recovery_info(&plan.path, rollout_reader(&plan.path)?)?;
             if info.logical_thread_id != logical_plan.logical_thread_id
                 || info.rollout_id != plan.rollout_id
                 || info.history_mode.as_deref() != Some("paginated")
@@ -2523,8 +2561,14 @@ fn verify_paginated_history_recovery(
                     plan.path.display()
                 );
             }
-            verify_rollout_semantic_sha256(&bytes, &plan.semantic_sha256)?;
-            verify_rollout_route(&plan.path, &bytes, target)?;
+            anyhow::ensure!(
+                info.semantic_sha256 == plan.semantic_sha256,
+                "迁移后会话语义内容发生未允许变化"
+            );
+            anyhow::ensure!(
+                verify_rollout_route(&plan.path, target)? == info.original_sha256,
+                "迁移后会话文件发生变化"
+            );
             if !paginated_projection_is_valid(Some(&history), &info)? {
                 anyhow::bail!(
                     "会话 {} 的物理 rollout {} 分页历史投影仍不可用",
@@ -2581,13 +2625,13 @@ fn plan_rollout(
             cached_entry: Some(entry.clone()),
         });
     }
-    let analysis = analyze_rollout_metadata_in_place(path, target)?;
+    let analysis = analyze_rollout_metadata_in_place(path, target, std::io::sink())?;
     Ok(PlannedRollout {
         plan: match analysis.write {
             Some(write) => RolloutPlan::Repair {
                 path: path.to_path_buf(),
                 original_sha256: write.original_sha256,
-                repaired_sha256: file_sha256_bytes(&write.repaired),
+                repaired_sha256: write.repaired_sha256,
                 meta_count: write.meta_count,
                 session_meta_count: analysis.session_meta_count,
                 write_mode: if !write.changes_layout {
@@ -2756,10 +2800,12 @@ impl RepairBackup {
         })
     }
 
-    fn add_bytes(&mut self, original: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    fn add_rollout(&mut self, original: &Path, digest: &str) -> anyhow::Result<()> {
         let backup = self.dir.join(format!("{:04}.bak", self.entries.len()));
-        fs::write(&backup, bytes)?;
-        let digest = file_sha256_bytes(bytes);
+        let mut output = crate::storage::create_private_file(&backup)?;
+        copy_rollout(original, &mut output, digest)?;
+        output.sync_all()?;
+        let digest = digest.to_owned();
         self.entries.push(BackupEntry {
             original: original.to_path_buf(),
             backup,
@@ -2836,19 +2882,24 @@ impl RepairBackup {
                 },
                 RepairWrite::Rollout(expected),
             ) => {
-                let original = fs::read(&entry.backup)?;
-                anyhow::ensure!(
-                    file_sha256_bytes(&original) == *snapshot_sha256,
-                    "备份字节哈希核验失败"
-                );
-                let current = fs::read(&entry.original)?;
-                if current == original {
+                let current = file_sha256(&entry.original)?;
+                if current == *snapshot_sha256 {
                     return Ok(());
                 }
-                verify_current_bytes(&current, expected, &entry.original)?;
                 anyhow::ensure!(
-                    atomic_write_if_unchanged(&entry.original, &current, &original)?
-                        .confirm_publication(&entry.original),
+                    current == *expected,
+                    "会话 {} 已被其他写入修改，已保留当前内容。",
+                    entry.original.display()
+                );
+                anyhow::ensure!(
+                    conditional_write_with(
+                        &entry.original,
+                        FileCheck::Sha256(expected),
+                        FileCheck::Sha256(snapshot_sha256),
+                        |output| copy_rollout(&entry.backup, output, snapshot_sha256)
+                            .map_err(|e| anyhow::anyhow!("备份字节哈希核验失败：{e}"))
+                    )?
+                    .confirm_publication(&entry.original),
                     "会话在回滚期间发生变化，已保留当前内容。"
                 );
             }
@@ -2928,9 +2979,12 @@ fn verify_repair_commit(
 ) -> anyhow::Result<()> {
     for (path, write) in writes {
         if let RepairWrite::Rollout(expected) = write {
-            let current = fs::read(path)?;
-            verify_current_bytes(&current, expected, path)?;
-            verify_rollout_route(path, &current, target)?;
+            let current = verify_rollout_route(path, target)?;
+            anyhow::ensure!(
+                current == *expected,
+                "会话 {} 已被其他写入修改，已保留当前内容。",
+                path.display()
+            );
         }
     }
     for (path, _, _) in database_plans {
@@ -2944,11 +2998,14 @@ fn verify_repair_commit(
     Ok(())
 }
 
-fn verify_rollout_route(path: &Path, bytes: &[u8], target: &str) -> anyhow::Result<()> {
+fn verify_rollout_route(path: &Path, target: &str) -> anyhow::Result<String> {
+    let mut lines = RolloutLines::new(rollout_reader(path)?);
+    let mut digest = Sha256::new();
     let mut session_meta_count = 0;
     let mut session_meta_target_count = 0;
-    for line in std::str::from_utf8(bytes)?.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    while let Some(line) = lines.next()? {
+        digest.update(line);
+        let Some(record) = routing_record(line)? else {
             continue;
         };
         let is_session_meta = record.get("type").and_then(Value::as_str) == Some("session_meta");
@@ -2970,64 +3027,64 @@ fn verify_rollout_route(path: &Path, bytes: &[u8], target: &str) -> anyhow::Resu
             path.display()
         );
     }
-    Ok(())
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// 迁移器允许规范化 provider、history_mode、空 history_base 与 ordinal；其余 JSON
 /// 记录的完整顺序、数量以及用户消息、工具调用/结果都参与哈希。
-fn rollout_semantic_sha256(bytes: &[u8]) -> anyhow::Result<String> {
-    let mut normalized = Vec::new();
-    for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-        let line = segment.strip_suffix(b"\n").unwrap_or(segment);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            continue;
-        }
-        let mut record: Value = serde_json::from_slice(line)?;
-        if let Some(object) = record.as_object_mut() {
-            object.remove("ordinal");
-            if object.get("type").and_then(Value::as_str) == Some("session_meta") {
-                if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
-                    payload.remove("model_provider");
-                    payload.remove("model_provider_id");
-                    payload.remove("history_mode");
-                    if payload.get("history_base").is_some_and(Value::is_null) {
-                        payload.remove("history_base");
-                    }
-                }
-            } else if matches!(
-                object.get("type").and_then(Value::as_str),
-                Some("turn_context")
-            ) {
-                if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
-                    payload.remove("model_provider");
-                    payload.remove("model_provider_id");
-                }
-            } else if object.get("type").and_then(Value::as_str) == Some("event_msg")
-                && object
-                    .get("payload")
-                    .and_then(|payload| payload.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("thread_settings_applied")
-            {
-                if let Some(settings) = object
-                    .get_mut("payload")
-                    .and_then(|payload| payload.get_mut("thread_settings"))
-                    .and_then(Value::as_object_mut)
-                {
-                    settings.remove("model_provider");
-                    settings.remove("model_provider_id");
+fn hash_semantic_record(digest: &mut Sha256, mut record: Value) -> anyhow::Result<()> {
+    if let Some(object) = record.as_object_mut() {
+        object.remove("ordinal");
+        if object.get("type").and_then(Value::as_str) == Some("session_meta") {
+            if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
+                payload.remove("model_provider");
+                payload.remove("model_provider_id");
+                payload.remove("history_mode");
+                if payload.get("history_base").is_some_and(Value::is_null) {
+                    payload.remove("history_base");
                 }
             }
+        } else if matches!(
+            object.get("type").and_then(Value::as_str),
+            Some("turn_context")
+        ) {
+            if let Some(payload) = object.get_mut("payload").and_then(Value::as_object_mut) {
+                payload.remove("model_provider");
+                payload.remove("model_provider_id");
+            }
+        } else if object.get("type").and_then(Value::as_str) == Some("event_msg")
+            && object
+                .get("payload")
+                .and_then(|payload| payload.get("type"))
+                .and_then(Value::as_str)
+                == Some("thread_settings_applied")
+        {
+            if let Some(settings) = object
+                .get_mut("payload")
+                .and_then(|payload| payload.get_mut("thread_settings"))
+                .and_then(Value::as_object_mut)
+            {
+                settings.remove("model_provider");
+                settings.remove("model_provider_id");
+            }
         }
-        normalized.push(record);
     }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&normalized)?)
-    ))
+    serde_json::to_writer(&mut *digest, &record)?;
+    digest.update(b"\n");
+    Ok(())
 }
 
+#[cfg(test)]
+fn rollout_semantic_sha256(bytes: &[u8]) -> anyhow::Result<String> {
+    let mut digest = Sha256::new();
+    let mut lines = RolloutLines::new(bytes);
+    while let Some(line) = lines.next()? {
+        hash_semantic_record(&mut digest, serde_json::from_slice(line)?)?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
 fn verify_rollout_semantic_sha256(bytes: &[u8], expected: &str) -> anyhow::Result<()> {
     let actual = rollout_semantic_sha256(bytes)?;
     if actual != expected {
@@ -3235,9 +3292,8 @@ fn repair_with_history_mode_and_guard_with_paths(
 }
 
 struct RolloutWrite {
-    original: Vec<u8>,
-    repaired: Vec<u8>,
     original_sha256: String,
+    repaired_sha256: String,
     meta_count: usize,
     changes_layout: bool,
 }
@@ -3247,30 +3303,87 @@ struct RolloutAnalysis {
     write: Option<RolloutWrite>,
 }
 
-/// 流式分析一个 rollout：只读，不写盘。仅补丁确认过的 provider 值字节，绝不重序列化
-/// 真实会话。长度变化由调用方检测并触发分页历史偏移的重建。
-fn analyze_rollout_metadata_in_place(path: &Path, target: &str) -> anyhow::Result<RolloutAnalysis> {
-    if fs::metadata(path)?.len() > MAX_REPAIR_ROLLOUT_BYTES {
-        anyhow::bail!("会话文件超过 256 MB，已跳过以避免占用过多内存");
+struct RolloutLines<R> {
+    input: R,
+    bytes: Vec<u8>,
+}
+
+fn rollout_reader(path: &Path) -> std::io::Result<BufReader<fs::File>> {
+    Ok(BufReader::with_capacity(128 * 1024, fs::File::open(path)?))
+}
+
+impl<R: BufRead> RolloutLines<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            bytes: Vec::new(),
+        }
     }
-    let original = fs::read(path)?;
+
+    fn next(&mut self) -> anyhow::Result<Option<&[u8]>> {
+        self.bytes.clear();
+        let read = self
+            .input
+            .by_ref()
+            .take(MAX_REPAIR_RECORD_BYTES + 1)
+            .read_until(b'\n', &mut self.bytes)?;
+        anyhow::ensure!(
+            read as u64 <= MAX_REPAIR_RECORD_BYTES,
+            "单条会话记录超过 256 MB，无法安全确认归属，已停止写入"
+        );
+        Ok((read != 0).then_some(&self.bytes))
+    }
+}
+
+// Validate the entire JSON record, but don't materialize large images and
+// compaction histories that have no routing fields.
+fn routing_record(line: &[u8]) -> serde_json::Result<Option<Value>> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    if line.len() > 128 * 1024 {
+        let header: Header = serde_json::from_slice(line)?;
+        if !matches!(
+            header.kind.as_deref(),
+            Some("session_meta" | "turn_context" | "event_msg")
+        ) {
+            return Ok(None);
+        }
+    }
+    serde_json::from_slice(line).map(Some)
+}
+
+// Preflight and publication use the exact same byte-preserving transform.
+fn analyze_rollout_metadata_in_place(
+    path: &Path,
+    target: &str,
+    mut output: impl Write,
+) -> anyhow::Result<RolloutAnalysis> {
+    let mut lines = RolloutLines::new(rollout_reader(path)?);
+    let mut original = Sha256::new();
+    let mut repaired = Sha256::new();
     let target_bytes = target.as_bytes();
     let mut session_meta_count = 0;
     let mut meta_count = 0;
-    let mut saw_session_meta = false;
-    let mut offset = 0;
-    let mut patches = Vec::new();
     let mut changes_layout = false;
-
-    for segment in original.split_inclusive(|byte| *byte == b'\n') {
-        let line_len = segment.len();
+    while let Some(segment) = lines.next()? {
+        original.update(segment);
+        let mut emit = |bytes: &[u8]| -> std::io::Result<()> {
+            repaired.update(bytes);
+            output.write_all(bytes)
+        };
         let line = segment.strip_suffix(b"\n").unwrap_or(segment);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let record = serde_json::from_slice::<Value>(line)
-            .map_err(|error| anyhow::anyhow!("未知 JSONL 结构，拒绝原位写入：{error}"))?;
+        let Some(record) = routing_record(line)
+            .map_err(|error| anyhow::anyhow!("未知 JSONL 结构，拒绝原位写入：{error}"))?
+        else {
+            emit(segment)?;
+            continue;
+        };
         let record_type = record.get("type").and_then(Value::as_str);
         if record_type == Some("session_meta") {
-            saw_session_meta = true;
             session_meta_count += 1;
             if record
                 .pointer("/payload/id")
@@ -3280,14 +3393,6 @@ fn analyze_rollout_metadata_in_place(path: &Path, target: &str) -> anyhow::Resul
                 anyhow::bail!("session_meta 缺少 id，拒绝原位写入");
             }
         }
-        let known_metadata = matches!(record_type, Some("session_meta") | Some("turn_context"))
-            || (record_type == Some("event_msg")
-                && record.pointer("/payload/type").and_then(Value::as_str)
-                    == Some("thread_settings_applied"));
-        if !known_metadata {
-            offset += line_len;
-            continue;
-        }
         // legacy rollout 的 turn_context 和 thread_settings_applied 记录经常
         // 没有 provider 字段；它们仍是合法历史，不能因为缺少可更新字段而
         // 阻断整个会话。session_meta 则必须包含 provider，才能确认路由目标。
@@ -3296,7 +3401,7 @@ fn analyze_rollout_metadata_in_place(path: &Path, target: &str) -> anyhow::Resul
             if record_type == Some("session_meta") {
                 anyhow::bail!("session_meta 缺少可原位更新的 model_provider 字段");
             }
-            offset += line_len;
+            emit(segment)?;
             continue;
         }
         if fields
@@ -3308,6 +3413,7 @@ fn analyze_rollout_metadata_in_place(path: &Path, target: &str) -> anyhow::Resul
         {
             anyhow::bail!("会话元数据包含冲突的 provider 别名，拒绝原位写入");
         }
+        let mut patches = Vec::new();
         for (field, provider) in fields {
             let (value_start, value_end) = unique_json_string_field_range(line, field)
                 .ok_or_else(|| anyhow::anyhow!("会话元数据结构未知，拒绝原位写入"))?;
@@ -3317,49 +3423,29 @@ fn analyze_rollout_metadata_in_place(path: &Path, target: &str) -> anyhow::Resul
             }
             if provider != target {
                 changes_layout |= value_end - value_start != target_bytes.len();
-                patches.push((offset + value_start, offset + value_end));
+                patches.push((value_start, value_end));
                 meta_count += 1;
             }
         }
-        offset += line_len;
-    }
-
-    if !saw_session_meta {
-        anyhow::bail!("未找到可验证的 session_meta，拒绝原位写入");
-    }
-    let write = if meta_count > 0 {
-        patches.sort_unstable_by_key(|(start, _)| *start);
-        let removed = patches
-            .iter()
-            .map(|(start, end)| end - start)
-            .sum::<usize>();
-        let mut repaired = Vec::with_capacity(
-            original
-                .len()
-                .saturating_add(patches.len().saturating_mul(target.len()))
-                .saturating_sub(removed),
-        );
+        patches.sort_unstable();
         let mut copied = 0;
         for (start, end) in patches {
-            repaired.extend_from_slice(&original[copied..start]);
-            repaired.extend_from_slice(target_bytes);
+            emit(&segment[copied..start])?;
+            emit(target_bytes)?;
             copied = end;
         }
-        repaired.extend_from_slice(&original[copied..]);
-        Some(RolloutWrite {
-            original_sha256: {
-                let mut hasher = Sha256::new();
-                hasher.update(&original);
-                format!("{:x}", hasher.finalize())
-            },
-            original,
-            repaired,
-            meta_count,
-            changes_layout,
-        })
-    } else {
-        None
-    };
+        emit(&segment[copied..])?;
+    }
+    if session_meta_count == 0 {
+        anyhow::bail!("未找到可验证的 session_meta，拒绝原位写入");
+    }
+    output.flush()?;
+    let write = (meta_count > 0).then(|| RolloutWrite {
+        original_sha256: format!("{:x}", original.finalize()),
+        repaired_sha256: format!("{:x}", repaired.finalize()),
+        meta_count,
+        changes_layout,
+    });
     Ok(RolloutAnalysis {
         session_meta_count,
         write,
@@ -3963,6 +4049,88 @@ mod tests {
         assert_eq!(repair_worker_count(2, 16), 2);
         assert_eq!(repair_worker_count(100, 2), 2);
         assert_eq!(repair_worker_count(100, 16), MAX_REPAIR_WORKERS);
+    }
+
+    #[test]
+    fn streamed_switch_rolls_back_without_changing_message_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let path = home.join("sessions/rollout-test.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let message = serde_json::json!({"type":"response_item","payload":{
+            "model_provider":"openai", "text":"正文".repeat(32 * 1024)
+        }});
+        let conversation = |provider: &str| {
+            format!(
+                "{}\r\n{message}\r\n{}",
+                serde_json::json!({"type":"session_meta","payload":{"id":"stream","model_provider":provider}}),
+                serde_json::json!({"type":"turn_context","payload":{"model_provider":provider}}),
+            )
+        };
+        let original = conversation("openai");
+        fs::write(&path, &original).unwrap();
+        let error = repair_after_connection_switch_with_commit(
+            &home,
+            "custom",
+            None,
+            None,
+            || Ok(true),
+            || {
+                assert_eq!(fs::read_to_string(&path).unwrap(), conversation("custom"));
+                Err(AppError::Internal("synthetic commit failure".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("synthetic commit failure"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "writes a 2.1 GiB synthetic conversation, backup and temporary file"]
+    fn switch_streams_multi_gigabyte_rollout_and_caches_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let manifest = dir.path().join("manifest.json");
+        let path = home.join("sessions/rollout-large.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let header =
+            r#"{"type":"session_meta","payload":{"id":"large","model_provider":"openai"}}"#;
+        let tail = r#"{"type":"turn_context","payload":{"model_provider":"openai"}}"#;
+        let mut expected = Sha256::new();
+        {
+            let mut output = BufWriter::new(fs::File::create(&path).unwrap());
+            writeln!(output, "{header}").unwrap();
+            expected.update(format!("{}\n", header.replace("openai", "custom")));
+            let record = format!(
+                "{{\"type\":\"compacted\",\"payload\":{{\"message\":\"{}\"}}}}\r\n",
+                "x".repeat(24 * 1024 * 1024)
+            );
+            for _ in 0..90 {
+                output.write_all(record.as_bytes()).unwrap();
+                expected.update(record.as_bytes());
+            }
+            output.write_all(tail.as_bytes()).unwrap();
+            output.flush().unwrap();
+            expected.update(tail.replace("openai", "custom"));
+        }
+        let switch = || {
+            repair_after_connection_switch_preserving_history_with_guard_at(
+                &home,
+                "custom",
+                Some(&manifest),
+                || Ok(true),
+            )
+            .unwrap()
+        };
+        let result = switch();
+        assert!(result.repair_complete, "{:?}", result.warnings);
+        assert_eq!(result.files_modified, 1);
+        assert_eq!(result.session_meta_updated, 2);
+        assert_eq!(
+            file_sha256(&path).unwrap(),
+            format!("{:x}", expected.finalize())
+        );
+        assert_eq!(switch().files_cached, 1);
     }
 
     #[test]
@@ -5868,7 +6036,8 @@ mod tests {
             })
         );
 
-        let recovered = mark_rollout_history_legacy(original.as_bytes(), "one").unwrap();
+        let mut recovered = Vec::new();
+        mark_rollout_history_legacy(original.as_bytes(), "one", &mut recovered).unwrap();
         let recovered = String::from_utf8(recovered).unwrap();
 
         assert!(recovered.ends_with(response));
@@ -6207,12 +6376,14 @@ mod tests {
             .is_empty()
         );
 
-        let analysis = analyze_rollout_metadata_in_place(&rollout, "custom").unwrap();
+        let mut repaired = Vec::new();
+        let analysis =
+            analyze_rollout_metadata_in_place(&rollout, "custom", &mut repaired).unwrap();
         assert_eq!(analysis.session_meta_count, 2);
         let write = analysis.write.unwrap();
         assert!(!write.changes_layout);
         assert_eq!(write.meta_count, 2);
-        let repaired = String::from_utf8(write.repaired).unwrap();
+        let repaired = String::from_utf8(repaired).unwrap();
         assert_eq!(repaired.matches("\"model_provider\":\"custom\"").count(), 2);
         assert!(repaired.contains(&format!("\"id\":\"{logical}\"")));
         assert!(repaired.contains(&format!("\"id\":\"{parent}\"")));
@@ -6394,7 +6565,7 @@ mod tests {
     fn t7_in_progress_turn_requires_paired_null_boundaries() {
         let temp = tempfile::tempdir().unwrap();
         let (_, rollout, _, history, _) = t7_gapped_projection_fixture(&temp, "custom");
-        let info = rollout_recovery_info(&rollout, &fs::read(&rollout).unwrap()).unwrap();
+        let info = rollout_recovery_info(&rollout, rollout_reader(&rollout).unwrap()).unwrap();
         let history = Connection::open(history).unwrap();
         history
             .execute(
@@ -6726,8 +6897,12 @@ mod tests {
         fs::write(&good, b"good-before").unwrap();
         fs::write(&bad, b"bad-before").unwrap();
         let mut backup = RepairBackup::create().unwrap();
-        backup.add_bytes(&good, b"good-before").unwrap();
-        backup.add_bytes(&bad, b"bad-before").unwrap();
+        backup
+            .add_rollout(&good, &file_sha256_bytes(b"good-before"))
+            .unwrap();
+        backup
+            .add_rollout(&bad, &file_sha256_bytes(b"bad-before"))
+            .unwrap();
         fs::write(&good, b"good-after").unwrap();
         fs::write(&bad, b"bad-after").unwrap();
         fs::remove_file(&backup.entries[1].backup).unwrap();
@@ -6760,7 +6935,9 @@ mod tests {
         let target = temp.path().join("target.jsonl");
         fs::write(&target, b"before").unwrap();
         let mut backup = RepairBackup::create().unwrap();
-        backup.add_bytes(&target, b"before").unwrap();
+        backup
+            .add_rollout(&target, &file_sha256_bytes(b"before"))
+            .unwrap();
         fs::write(&target, b"external-after").unwrap();
         fs::write(&backup.entries[0].backup, b"corrupt").unwrap();
 
@@ -6821,13 +6998,21 @@ mod tests {
         let target = temp.path().join("rollout.jsonl");
         fs::write(&target, b"before").unwrap();
         let mut backup = RepairBackup::create().unwrap();
-        backup.add_bytes(&target, b"before").unwrap();
+        backup
+            .add_rollout(&target, &file_sha256_bytes(b"before"))
+            .unwrap();
         let mut written = HashMap::new();
 
-        let error = track_atomic_write_result(&target, b"before", b"after", &mut written, || {
-            atomic_write(&target, b"after")?;
-            anyhow::bail!("模拟 rename 后目录 fsync 失败")
-        })
+        let error = track_atomic_write_result(
+            &target,
+            &file_sha256_bytes(b"before"),
+            &file_sha256_bytes(b"after"),
+            &mut written,
+            || {
+                atomic_write(&target, b"after")?;
+                anyhow::bail!("模拟 rename 后目录 fsync 失败")
+            },
+        )
         .unwrap_err();
 
         assert!(error.to_string().contains("rename 后目录 fsync"));

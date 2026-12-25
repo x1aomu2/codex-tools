@@ -31,6 +31,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+mod large_file_tests;
 mod subscription;
 #[cfg(test)]
 mod subscription_tests;
@@ -38,7 +40,7 @@ mod subscription_tests;
 const SCHEMA_VERSION: i64 = 10;
 const OFFICIAL_IDENTITY_PROVIDER_ID: &str = "__official__";
 const MISSING_IDENTITY_PROVIDER_ID: &str = "__missing_provider__";
-const MAX_ROLLOUT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WARNINGS_PER_ROLLOUT: usize = 100;
 const MAX_METADATA_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORD_LINE_BYTES: usize = 8 * 1024 * 1024;
 const COLLECTION_EPOCH_METADATA_KEY: &str = "usage_collection_started_at_ms";
@@ -2002,6 +2004,31 @@ impl From<&str> for FileRefreshError {
     }
 }
 
+// Only the top-level type is relevant for these two envelopes. Compaction can
+// embed older records (including token_count) and response items can contain
+// large images. An unfamiliar header still gets the normal oversize warning.
+fn oversized_non_usage_record(line: &[u8]) -> bool {
+    const PAYLOAD: &[u8] = br#""payload""#;
+    let prefix = &line[..line.len().min(512)];
+    let Some(end) = prefix
+        .windows(PAYLOAD.len())
+        .position(|part| part == PAYLOAD)
+    else {
+        return false;
+    };
+    let Some(header) = prefix[..end].trim_ascii_end().strip_suffix(b",") else {
+        return false;
+    };
+    let mut header = header.to_vec();
+    header.push(b'}');
+    serde_json::from_slice::<serde_json::Value>(&header).is_ok_and(|value| {
+        matches!(
+            value.get("type").and_then(|kind| kind.as_str()),
+            Some("response_item" | "compacted")
+        )
+    })
+}
+
 fn refresh_file(
     transaction: &mut rusqlite::Transaction<'_>,
     path: &Path,
@@ -2014,9 +2041,6 @@ fn refresh_file(
         ..
     } = context;
     let metadata = fs::metadata(path).map_err(|error| format!("无法读取会话文件：{error}"))?;
-    if metadata.len() > MAX_ROLLOUT_BYTES {
-        return Err("会话文件超过 256 MB，已跳过以避免占用过多内存。".into());
-    }
     let file_modified_at_ms = file_modified_at_ms(&metadata);
     // 先按路径和文件戳命中游标，避免每次刷新都读取 JSONL 头部来发现 rollout_id。
     // 只有新增、追加、截断或替换的文件才进入 discover_rollout/增量解析。
@@ -2062,15 +2086,18 @@ fn refresh_file(
     if !rebuild_rollout {
         rebuild_rollout = match cursor.as_ref() {
             Some(cursor) if cursor.byte_offset <= metadata.len() => {
-                prefix_hasher = rollout_prefix_hasher(path, cursor.byte_offset)?;
                 match cursor.prefix_sha256.as_deref() {
-                    Some(expected) => prefix_hasher.clone().finalize_hex() != expected,
+                    Some(expected) => {
+                        prefix_hasher = rollout_prefix_hasher(path, cursor.byte_offset)?;
+                        prefix_hasher.clone().finalize_hex() != expected
+                    }
                     None => !committed_prefix_matches(
                         transaction,
                         path,
                         &discovered,
                         cursor,
                         collection_epoch,
+                        &mut prefix_hasher,
                     )?,
                 }
             }
@@ -2131,15 +2158,26 @@ fn refresh_file(
         }
     };
 
-    let file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
-    let mut reader = BufReader::new(file);
-    reader
-        .seek(SeekFrom::Start(offset))
+    let mut file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
+    file.seek(SeekFrom::Start(offset))
         .map_err(|error| format!("无法定位会话文件游标：{error}"))?;
+    // Stop at the scan's original EOF even if Codex keeps appending to this log.
+    let mut reader = BufReader::new(file.take(metadata.len() - offset));
 
+    // Keep events and the cursor atomic without buffering a whole session in RAM.
+    let savepoint = transaction.savepoint()?;
+    if upgrading {
+        clear_upgrading_rollout(&savepoint, path, &discovered, collection_epoch)?;
+    } else if rebuild_rollout {
+        savepoint.execute(
+            "DELETE FROM usage_events WHERE rollout_id = ?1",
+            params![rollout_id],
+        )?;
+    }
     let mut current_offset = offset;
-    let mut events = vec![];
+    let mut events_added = 0;
     let mut warnings = vec![];
+    let mut omitted_warnings = 0;
     let mut partial_lines = 0;
     let mut events_skipped = 0;
     let mut inherited_events_skipped = 0;
@@ -2167,20 +2205,28 @@ fn refresh_file(
         if trimmed.is_empty() {
             continue;
         }
-        if line.truncated || trimmed.len() > MAX_RECORD_LINE_BYTES {
+        let parsed = if line.truncated || trimmed.len() > MAX_RECORD_LINE_BYTES {
+            if oversized_non_usage_record(trimmed) {
+                continue;
+            }
             if upgrading {
                 return Err("会话日志行超过 8 MB。".into());
             }
-            events_skipped += 1;
-            warnings.push(UsageWarning {
-                path: Some(path.display().to_string()),
-                message: "跳过超过 8 MB 的会话日志行。".into(),
-            });
-            continue;
-        }
-
-        match parse_line(trimmed, &mut state) {
-            Ok(LineResult::Event(event)) => events.push(event),
+            Err("跳过超过 8 MB 的会话日志行。".to_owned())
+        } else {
+            parse_line(trimmed, &mut state)
+        };
+        match parsed {
+            Ok(LineResult::Event(event)) => {
+                if event.occurred_at_ms < collection_epoch
+                    || (enrich_speed
+                        && event.occurred_at_ms < now_utc_ms.saturating_sub(USAGE_RETENTION_MS))
+                {
+                    events_skipped += 1;
+                } else if insert_event(&savepoint, &rollout_id, &event, context, enrich_speed)? {
+                    events_added += 1;
+                }
+            }
             Ok(LineResult::Ignored) => {}
             Ok(LineResult::SkippedInheritedUsage) => {
                 events_skipped += 1;
@@ -2191,35 +2237,26 @@ fn refresh_file(
                     return Err(message.into());
                 }
                 events_skipped += 1;
-                warnings.push(UsageWarning {
-                    path: Some(path.display().to_string()),
-                    message,
-                });
+                if warnings.len() < MAX_WARNINGS_PER_ROLLOUT - 1 {
+                    warnings.push(UsageWarning {
+                        path: Some(path.display().to_string()),
+                        message,
+                    });
+                } else {
+                    omitted_warnings += 1;
+                }
             }
         }
     }
 
-    let savepoint = transaction.savepoint()?;
-    if upgrading {
-        clear_upgrading_rollout(&savepoint, path, &discovered, collection_epoch)?;
-    } else if rebuild_rollout {
-        savepoint.execute(
-            "DELETE FROM usage_events WHERE rollout_id = ?1",
-            params![rollout_id],
-        )?;
+    if reader.get_ref().limit() != 0 {
+        return Err("读取会话文件时文件被截短，下次扫描将重试。".into());
     }
-    let mut events_added = 0;
-    for event in events {
-        if event.occurred_at_ms < collection_epoch
-            || (enrich_speed
-                && event.occurred_at_ms < now_utc_ms.saturating_sub(USAGE_RETENTION_MS))
-        {
-            events_skipped += 1;
-            continue;
-        }
-        if insert_event(&savepoint, &rollout_id, &event, context, enrich_speed)? {
-            events_added += 1;
-        }
+    if omitted_warnings > 0 {
+        warnings.push(UsageWarning {
+            path: Some(path.display().to_string()),
+            message: format!("此会话另有 {omitted_warnings} 条日志警告未显示。"),
+        });
     }
     savepoint.execute(
         UPSERT_USAGE_CURSOR_SQL,
@@ -2324,16 +2361,29 @@ fn committed_prefix_matches(
     discovered: &DiscoveredRollout,
     cursor: &StoredCursor,
     collection_epoch: i64,
+    hasher: &mut Sha256,
 ) -> Result<bool, String> {
     let file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
     let mut reader = BufReader::new(file);
     let mut state = initial_parser_state(discovered);
     let mut offset = 0u64;
-    let mut expected_events = Vec::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT event_ordinal, event_id FROM usage_events
+             WHERE rollout_id = ?1 ORDER BY event_ordinal",
+        )
+        .map_err(|error| format!("读取待验证会话用量失败：{error}"))?;
+    let mut stored_events = statement
+        .query_map(params![discovered.rollout_id], |row| {
+            Ok((i64_to_u64(row.get(0)?)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("验证会话用量失败：{error}"))?;
 
     while offset < cursor.byte_offset {
-        let line = read_bounded_line(&mut reader, MAX_RECORD_LINE_BYTES, |_| {})
-            .map_err(|error| format!("验证会话文件前缀失败：{error}"))?;
+        let line = read_bounded_line(&mut reader, MAX_RECORD_LINE_BYTES, |chunk| {
+            hasher.update(chunk)
+        })
+        .map_err(|error| format!("验证会话文件前缀失败：{error}"))?;
         if line.bytes_read == 0
             || !line.complete
             || offset.saturating_add(line.bytes_read as u64) > cursor.byte_offset
@@ -2348,7 +2398,13 @@ fn committed_prefix_matches(
         }
         if let Ok(LineResult::Event(event)) = parse_line(trimmed, &mut state) {
             if event.occurred_at_ms >= collection_epoch {
-                expected_events.push((event.ordinal, event_id(&discovered.rollout_id, &event)));
+                let stored = stored_events
+                    .next()
+                    .transpose()
+                    .map_err(|error| format!("验证会话用量失败：{error}"))?;
+                if stored != Some((event.ordinal, event_id(&discovered.rollout_id, &event))) {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -2367,20 +2423,11 @@ fn committed_prefix_matches(
         return Ok(false);
     }
 
-    let mut statement = connection
-        .prepare(
-            "SELECT event_ordinal, event_id FROM usage_events
-             WHERE rollout_id = ?1 ORDER BY event_ordinal",
-        )
-        .map_err(|error| format!("读取待验证会话用量失败：{error}"))?;
-    let stored_events = statement
-        .query_map(params![discovered.rollout_id], |row| {
-            Ok((i64_to_u64(row.get(0)?)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| format!("验证会话用量失败：{error}"))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| format!("验证会话用量失败：{error}"))?;
-    Ok(expected_events == stored_events)
+    stored_events
+        .next()
+        .transpose()
+        .map(|extra| extra.is_none())
+        .map_err(|error| format!("验证会话用量失败：{error}"))
 }
 
 fn rollout_state(path: &Path, boundary_marker_required: bool) -> Result<ParserState, String> {
@@ -3217,7 +3264,10 @@ fn local_hour_start_ms(occurred_at_ms: i64) -> Option<i64> {
 }
 
 fn ensure_hourly_points(points: &mut BTreeMap<i64, UsageTrendPoint>, range: &UsageRange) {
-    let mut cursor = range.start_at_ms;
+    // Include the last partial hour even when the range starts mid-hour.
+    let Some(mut cursor) = local_hour_start_ms(range.start_at_ms) else {
+        return;
+    };
     while cursor < range.end_at_ms {
         if let Some(bucket_start) = local_hour_start_ms(cursor) {
             points
@@ -3723,7 +3773,7 @@ mod tests {
         assert!(!next.truncated);
     }
 
-    fn rollout_prefix() -> &'static str {
+    pub(super) fn rollout_prefix() -> &'static str {
         concat!(
             r#"{"type":"session_meta","payload":{"id":"rollout-ledger","model_provider":"openai"}}"#,
             "\n",
@@ -3808,7 +3858,7 @@ mod tests {
         file.write_all(rollout_event().as_bytes()).unwrap();
     }
 
-    fn write_rollout(home: &Path, text: &str) -> std::path::PathBuf {
+    pub(super) fn write_rollout(home: &Path, text: &str) -> std::path::PathBuf {
         let path = home.join("sessions/2026/08/rollout.jsonl");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
@@ -4708,7 +4758,7 @@ mod tests {
         assert_eq!(overview.collection_started_at_ms, Some(1_754_121_000_000));
     }
 
-    fn query(ledger: &UsageLedger) -> crate::models::UsageOverview {
+    pub(super) fn query(ledger: &UsageLedger) -> crate::models::UsageOverview {
         ledger
             .query(UsageQuery {
                 range: UsageRange {
@@ -4878,7 +4928,12 @@ mod tests {
         assert_eq!(query(&ledger).totals.requests, 1);
     }
 
-    fn cumulative_snapshot(timestamp: &str, input: u64, output: u64, cumulative: u64) -> String {
+    pub(super) fn cumulative_snapshot(
+        timestamp: &str,
+        input: u64,
+        output: u64,
+        cumulative: u64,
+    ) -> String {
         let usage = serde_json::json!({
             "input_tokens": input, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
             "output_tokens": output, "reasoning_output_tokens": 0, "total_tokens": input + output
@@ -6084,6 +6139,17 @@ mod tests {
             super::local_hour_start_ms(first),
             super::local_hour_start_ms(next_hour)
         );
+
+        let mut points = std::collections::BTreeMap::new();
+        super::ensure_hourly_points(
+            &mut points,
+            &UsageRange {
+                start_at_ms: same_hour,
+                end_at_ms: next_hour + 60_000,
+            },
+        );
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[&next_hour].requests, 0);
     }
 
     #[test]

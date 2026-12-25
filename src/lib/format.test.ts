@@ -41,21 +41,19 @@ describe("format helpers", () => {
     expect(formatTokens(12_400)).toContain("万")
   })
 
-  it("formats precise USD amounts with a narrow dollar symbol", () => {
-    const value = formatUsd(123_456)
-
-    expect(value).toBe("$0.1235")
-    expect(value[0]).toBe("$")
-    expect(value).not.toContain("US$")
-  })
-
-  it("keeps compact USD amount precision with a narrow dollar symbol", () => {
-    const value = formatUsd(100_000)
-
-    expect(value).toBe("$0.10")
-    expect(value[0]).toBe("$")
-    expect(value).not.toContain("US$")
-  })
+  it.each([
+    [0, "$0.00"],
+    [4_999, "$0.00"],
+    [5_000, "$0.01"],
+    [100_000, "$0.10"],
+    [1_184_300, "$1.18"],
+    [1_461_358_500, "$1,461.36"],
+  ] as const)(
+    "formats %i microdollars to two decimal places",
+    (amount, usd) => {
+      expect(formatUsd(amount)).toBe(usd)
+    }
+  )
 
   it("formats invalid timestamps as unavailable", () => {
     expect(formatDate(Number.POSITIVE_INFINITY)).toBe("—")

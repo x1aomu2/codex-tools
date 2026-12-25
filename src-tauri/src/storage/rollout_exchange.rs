@@ -1,5 +1,5 @@
 use super::{
-    ConditionalWrite, FilePublication, UnfinishedFilePublication, create_private_file,
+    ConditionalWrite, FileCheck, FilePublication, UnfinishedFilePublication, create_private_file,
     sync_parent_directory, temporary_path,
 };
 use std::{
@@ -24,8 +24,8 @@ pub(super) fn recover_pending(
 pub(super) fn replace(
     path: &Path,
     staged: &Path,
-    expected: &[u8],
-    replacement: &[u8],
+    expected: FileCheck<'_>,
+    replacement: FileCheck<'_>,
 ) -> anyhow::Result<ConditionalWrite> {
     checked_exchange(
         path,
@@ -34,7 +34,7 @@ pub(super) fn replace(
         replacement,
         swap,
         publish_if_absent,
-        |path, bytes| discard_closed_file_if(path, |file| Ok(fs::read(file)? == bytes)),
+        |path, bytes| discard_closed_file_if(path, |file| Ok(bytes.matches_path(file)?)),
         sync_parent_directory,
     )
 }
@@ -43,11 +43,11 @@ pub(super) fn replace(
 fn checked_exchange(
     path: &Path,
     staged: &Path,
-    expected: &[u8],
-    replacement: &[u8],
+    expected: FileCheck<'_>,
+    replacement: FileCheck<'_>,
     mut swap: impl FnMut(&Path, &Path) -> io::Result<()>,
     publish: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
-    discard: impl Fn(&Path, &[u8]) -> anyhow::Result<DisplacedFile>,
+    discard: impl Fn(&Path, FileCheck<'_>) -> anyhow::Result<DisplacedFile>,
     sync_directory: impl FnOnce(&Path) -> io::Result<()>,
 ) -> anyhow::Result<ConditionalWrite> {
     if let Err(error) = swap(path, staged) {
@@ -88,7 +88,7 @@ fn checked_exchange(
 fn replace_using_moves(
     path: &Path,
     staged: &Path,
-    expected: &[u8],
+    expected: FileCheck<'_>,
     mut publish: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
     sync_directory: impl FnOnce(&Path) -> io::Result<()>,
 ) -> anyhow::Result<ConditionalWrite> {
@@ -101,7 +101,7 @@ fn replace_using_moves(
     };
     let displaced = pending.original();
     let published = (|| -> anyhow::Result<bool> {
-        if !fs::symlink_metadata(&displaced)?.is_file() || fs::read(&displaced)? != expected {
+        if !fs::symlink_metadata(&displaced)?.is_file() || !expected.matches_path(&displaced)? {
             return Ok(false);
         }
         publish(staged, path)?;
@@ -485,12 +485,12 @@ mod tests {
 
     fn discard_for_test(
         path: &Path,
-        expected: &[u8],
+        expected: FileCheck<'_>,
         unlink: impl FnOnce(&Path) -> io::Result<()>,
     ) -> anyhow::Result<DisplacedFile> {
         discard_if_closed_and_unchanged(
             path,
-            |path| Ok(fs::read(path)? == expected),
+            |path| Ok(expected.matches_path(path)?),
             |a, b| fs::hard_link(a, b),
             unlink,
         )
@@ -507,8 +507,8 @@ mod tests {
             let result = checked_exchange(
                 &live,
                 &staged,
-                b"original",
-                b"replacement",
+                FileCheck::Bytes(b"original"),
+                FileCheck::Bytes(b"replacement"),
                 |a, b| {
                     if swap_supported {
                         swap(a, b)
@@ -549,8 +549,8 @@ mod tests {
             let result = checked_exchange(
                 &live,
                 &staged,
-                b"original",
-                b"replacement",
+                FileCheck::Bytes(b"original"),
+                FileCheck::Bytes(b"replacement"),
                 |a, b| {
                     swap(a, b)?;
                     if let Some(mut writer) = original_writer.take() {
@@ -608,8 +608,8 @@ mod tests {
         let result = checked_exchange(
             &live,
             &staged,
-            b"original",
-            b"replacement",
+            FileCheck::Bytes(b"original"),
+            FileCheck::Bytes(b"replacement"),
             swap,
             publish_without_rename,
             |path, expected| discard_for_test(path, expected, closed),
@@ -634,8 +634,8 @@ mod tests {
             let result = checked_exchange(
                 &live,
                 &staged,
-                b"original",
-                b"replacement",
+                FileCheck::Bytes(b"original"),
+                FileCheck::Bytes(b"replacement"),
                 |a, b| {
                     if swap_supported {
                         swap(a, b)
@@ -647,7 +647,7 @@ mod tests {
                 |file, bytes| {
                     discard_if_closed_and_unchanged(
                         file,
-                        |path| Ok(fs::read(path)? == bytes),
+                        |path| Ok(bytes.matches_path(path)?),
                         |_, _| Err(io::ErrorKind::Unsupported.into()),
                         |_| panic!("a failed link must never lead to removing the original"),
                     )
@@ -682,8 +682,8 @@ mod tests {
         let error = checked_exchange(
             &live,
             &staged,
-            b"original",
-            b"replacement",
+            FileCheck::Bytes(b"original"),
+            FileCheck::Bytes(b"replacement"),
             |_, _| Err(io::ErrorKind::Unsupported.into()),
             |source, target| {
                 if source == staged {
@@ -874,8 +874,8 @@ mod tests {
             checked_exchange(
                 &live,
                 &home.join("staged"),
-                original,
-                b"replacement",
+                FileCheck::Bytes(original),
+                FileCheck::Bytes(b"replacement"),
                 |_, _| Err(io::ErrorKind::Unsupported.into()),
                 |_, target| {
                     assert!(!target.exists());

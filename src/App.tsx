@@ -64,6 +64,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
+import { periodLabel, type UsagePeriod } from "@/features/usage/period"
+import { UsagePeriodField } from "@/features/usage/usage-period-field"
 import { errorMessage } from "@/lib/format"
 import { call } from "@/lib/ipc"
 import { createRequestGate } from "@/lib/request-gate"
@@ -179,7 +181,7 @@ export default function App() {
     connections?: ProviderOverview
     selectedConnection?: string
   }>({})
-  const [usageDays, setUsageDays] = useState(7)
+  const [usagePeriod, setUsagePeriod] = useState<UsagePeriod>(7)
   const [usageGroupBy, setUsageGroupBy] = useState<UsageGroupBy>("model")
   const [sessionQuery, setSessionQuery] = useState("")
   const [sessionQueryDraft, setSessionQueryDraft] = useState("")
@@ -315,7 +317,7 @@ export default function App() {
 
   const contextLabel = useMemo(() => {
     if (page === "usage")
-      return `最近 ${usageDays} 天 · ${usageGroupBy === "model" ? "按模型" : "按账号"}`
+      return `${periodLabel(usagePeriod)} · ${usageGroupBy === "model" ? "按模型" : "按账号"}`
     if (page === "sessions") return sessionQuery || "全部会话"
     if (page === "settings") {
       return settingsSectionLabels[settingsSection]
@@ -350,7 +352,7 @@ export default function App() {
     selectedConnection,
     sessionQuery,
     settingsSection,
-    usageDays,
+    usagePeriod,
     usageGroupBy,
   ])
 
@@ -517,7 +519,7 @@ export default function App() {
                   (connections ? (
                     <UsagePage
                       {...sharedProps}
-                      days={usageDays}
+                      period={usagePeriod}
                       groupBy={usageGroupBy}
                       providers={connections.providers}
                     />
@@ -550,8 +552,8 @@ export default function App() {
               connections={connections}
               selectedConnection={selectedConnection}
               onSelectedConnectionChange={selectConnection}
-              usageDays={usageDays}
-              onUsageDaysChange={setUsageDays}
+              usagePeriod={usagePeriod}
+              onUsagePeriodChange={setUsagePeriod}
               usageGroupBy={usageGroupBy}
               onUsageGroupByChange={setUsageGroupBy}
               sessionQueryDraft={sessionQueryDraft}
@@ -680,8 +682,8 @@ function ContextSheet({
   connections,
   selectedConnection,
   onSelectedConnectionChange,
-  usageDays,
-  onUsageDaysChange,
+  usagePeriod,
+  onUsagePeriodChange,
   usageGroupBy,
   onUsageGroupByChange,
   sessionQueryDraft,
@@ -697,8 +699,8 @@ function ContextSheet({
   connections?: ProviderOverview
   selectedConnection?: string
   onSelectedConnectionChange: (id: string) => void
-  usageDays: number
-  onUsageDaysChange: (days: number) => void
+  usagePeriod: UsagePeriod
+  onUsagePeriodChange: (period: UsagePeriod) => void
   usageGroupBy: UsageGroupBy
   onUsageGroupByChange: (groupBy: UsageGroupBy) => void
   sessionQueryDraft: string
@@ -729,7 +731,10 @@ function ContextSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="left">
+      <SheetContent
+        side="left"
+        className={page === "usage" ? "data-[side=left]:w-84" : undefined}
+      >
         <SheetHeader>
           <SheetTitle>
             {page === "usage"
@@ -743,21 +748,11 @@ function ContextSheet({
         <SheetBody className="gap-3">
           {page === "usage" && (
             <FieldGroup>
-              <Field>
-                <FieldLabel>时间范围</FieldLabel>
-                <ToggleGroup
-                  variant="outline"
-                  spacing={0}
-                  value={[String(usageDays)]}
-                  onValueChange={(value) => {
-                    if (value[0]) onUsageDaysChange(Number(value[0]))
-                  }}
-                >
-                  <ToggleGroupItem value="1">今天</ToggleGroupItem>
-                  <ToggleGroupItem value="7">7 天</ToggleGroupItem>
-                  <ToggleGroupItem value="30">30 天</ToggleGroupItem>
-                </ToggleGroup>
-              </Field>
+              <UsagePeriodField
+                period={usagePeriod}
+                onChange={onUsagePeriodChange}
+                onApply={() => onOpenChange(false)}
+              />
               <Field>
                 <FieldLabel>汇总方式</FieldLabel>
                 <ToggleGroup

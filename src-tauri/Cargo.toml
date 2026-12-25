@@ -1,6 +1,6 @@
 [package]
 name = "codex-tools"
-version = "0.7.18"
+version = "0.7.19"
 edition = "2024"
 license-file = "../LICENSE"
 description = "OpenAI Responses provider manager and session repair tool for Codex"
