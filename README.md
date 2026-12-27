@@ -1,12 +1,10 @@
-# Codex Tools
-
 <p align="center">
-  <img alt="Codex Tools" src="assets/app-icon-master.png" width="96" />
+  <img src="assets/app-icon-master.png" alt="" width="80" />
 </p>
 
-<p align="center">
-  在 Windows 和 macOS 上管理 Codex 的 OpenAI 账号与兼容 Responses API 的第三方服务。
-</p>
+<h1 align="center">Codex Tools</h1>
+
+<p align="center">在 Windows 和 macOS 上切换 Codex 账号与 API 服务，查看额度和输出速度，管理本机会话。</p>
 
 <p align="center">
   <a href="https://github.com/x1aomu2/codex-tools/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/x1aomu2/codex-tools/actions/workflows/ci.yml/badge.svg?branch=main&amp;event=push" /></a>
@@ -14,87 +12,131 @@
   <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/github/license/x1aomu2/codex-tools?color=blue" /></a>
 </p>
 
-Codex Tools 是一个轻量的 Tauri 2 + Rust 桌面应用，直接管理 Codex 配置，不保存聊天正文。
-
-## 界面预览
-
 <p align="center">
-  <img alt="Codex Tools 截图" src="assets/screenshot.png" width="90%" />
+  <a href="https://github.com/x1aomu2/codex-tools/releases/latest"><strong>下载最新版</strong></a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#用量与输出速度">查看 token/s</a> ·
+  <a href="#会话管理">会话管理</a> ·
+  <a href="https://github.com/x1aomu2/codex-tools/issues">反馈问题</a>
 </p>
 
-## 主要功能
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png" />
+    <img src="assets/screenshot.png" alt="Codex Tools 概览，显示当前账号的可用额度、重置时间和用量趋势" width="720" />
+  </picture>
+</p>
 
-- **账号与 API 服务**：多 OpenAI 账号（设备码授权 / Cookie 导入）与多第三方服务（一个服务一个 Key），随时切换；登录、Token 刷新与连接测试遵循系统代理。
-- **模型管理**：保存/切换服务时自动从 `/models` 拉取可用模型，并用 models.dev 补充名称、上下文窗口与简介；可手动同步。Codex Tools 运行期间，每 10 分钟检查当前启用的第三方服务，Codex 已退出时自动同步模型。
-- **Chat Completions 转换**：DeepSeek、Moonshot、GLM、Qwen 等只有 Chat API 的服务，可在本机 `127.0.0.1:27777` 启动转换代理，把 Responses 请求翻译成 Chat 转发，支持多轮工具调用、图片输入、思考模式及经过 Schema 校验的结构化输出兼容。
-- **模型解锁**：通过 CDP 以调试模式启动 Codex 并注入脚本，模型目录只包含当前服务商实际存在的模型，不修改安装文件。
-- **用量与费用**：直接读取本机 Codex 会话日志，估算 Token 与美元费用（官方参考价或自定义价格规则），不 Hook、不抓包、不上传。
-- **会话诊断**：扫描、修复会话并同步已识别会话的 Provider 元数据。
-
-支持 Windows 10/11 与 macOS 11+（Apple Silicon）。
+<p align="center"><sub>截图来自 v0.7.20，账号、会话、用量、费用和速度均为模拟数据。</sub></p>
 
 ## 下载与安装
 
-从 [Releases](https://github.com/x1aomu2/codex-tools/releases/latest) 下载对应平台的安装包：
+在 [最新发布页](https://github.com/x1aomu2/codex-tools/releases/latest) 的 **Assets** 中找到对应后缀的安装包。
 
-| 平台                | 发布产物                | 系统要求                |
-| ------------------- | ----------------------- | ----------------------- |
-| Windows x64         | `_x64-setup.exe` 安装包 | Windows 10/11、WebView2 |
-| macOS Apple Silicon | `_aarch64.dmg` 磁盘映像 | macOS 11 或更高版本     |
+| 平台                | 安装包           | 系统要求                |
+| ------------------- | ---------------- | ----------------------- |
+| Windows x64         | `_x64-setup.exe` | Windows 10/11、WebView2 |
+| macOS Apple Silicon | `_aarch64.dmg`   | macOS 11 或更高版本     |
 
 > [!IMPORTANT]
-> 当前自动构建的安装包尚未配置代码签名，系统可能显示“未知发布者”或阻止打开。请核对 Release 来源与 `SHA256SUMS.txt`；不确定时请从源码构建。
-
-macOS 首次启动若被 Gatekeeper 阻止，在“系统设置 → 隐私与安全性”中确认来源即可。若核对校验和后仍误报损坏，只移除该应用的隔离标记：
-
-```shell
-xattr -dr com.apple.quarantine "/Applications/Codex Tools.app"
-```
-
-启动后应用会自动寻找 Codex 配置目录和 CLI，也可用 `CODEX_HOME` 与 `CODEX_BIN` 指定位置。
+> Windows 安装包未签名，macOS 应用未经公证，系统可能阻止打开。安装前请确认下载来源，并用同一发布页的 `SHA256SUMS.txt` 核对文件。也可以[从源码构建](#本地开发)。
 
 ## 快速开始
 
-1. 启动 Codex Tools，在设置页确认 Codex 路径；未识别时可手动选择（macOS 选 `.app`，Windows 选可执行文件）。
-2. 添加 OpenAI 账号（设备码 / Cookie）或兼容 Responses / Chat Completions API 的服务。
-3. 测试连接、同步模型并选择当前使用的账号或服务。
-4. 从概览点击“启动 Codex”；需要第三方模型目录时可在设置页使用模型解锁。
+1. 打开 Codex Tools，进入「设置 → 启动程序」。如果没有自动识别 ChatGPT 或 Codex，手动选择 Windows 可执行文件或 macOS 的 `.app`。
+2. 在「连接」里选择「OpenAI 授权」并按设备码登录，或选择「导入 Cookie」。使用第三方服务时，选择「添加 API 服务」并填写服务地址和 API Key。
+3. 在「概览」或「连接」页点击顶部的连接名称，选择要用的账号或服务，点击「设为当前」。
+4. 点击「启动 Codex」。使用 OpenAI 账号时，可以在「概览」查看剩余额度和重置时间。
 
-切换账号、服务或修复会话归属前，应用会要求先退出正在运行的 Codex 实例。也请避免用其他工具同时编辑 `config.toml` 或 `auth.json`；检测到外部修改时，本次切换会停止并要求重试。
+切换连接前请先退出 Codex，并避免同时用其他工具编辑 `config.toml` 或 `auth.json`。检测到外部修改时，应用会停止本次切换。
 
-## 配置行为
+## 连接与模型
 
-第三方服务激活后，应用把所选服务写入 Codex 配置：
+| 服务支持的接口   | 连接方式                                                                                                  |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| Responses API    | Codex 直接向所选服务发送请求。                                                                            |
+| Chat Completions | Codex Tools 在 `127.0.0.1:27777` 将 Responses 请求转换后转发给所选服务。使用期间请保持 Codex Tools 运行。 |
 
-```toml
-model_provider = "custom"
+保存或切换服务时，应用会尝试从 `/models` 同步模型，并从 `models.dev` 补充模型信息。你也可以手动同步或添加自定义模型 ID。
 
-[model_providers.custom]
-name = "<Provider 名称>"
-wire_api = "responses"
-requires_openai_auth = true
-base_url = "https://api.example.com/v1"
+需要在 Codex 中显示第三方模型时，可在设置中启用模型解锁。该功能以调试模式启动 Codex，通过 CDP 注入脚本，不修改 Codex 安装文件。
 
-[model_providers.custom.http_headers]
-X-Custom-Header = "<可选请求头>"
-```
+## 用量与输出速度
 
-对应的 `auth.json` 会重建为只含当前第三方凭据。切换回官方账号时，应用删除受管的 `custom` 字段并写入所选账号凭据；MCP、Skills、Hooks、沙箱及其他未知配置保持不变。
+打开「用量」，点击「扫描」，在「明细」里按账号或模型比较普通、Fast 和 Ultrafast 等档位的正文输出速度。点击某一行，可以查看每个档位的样本数，以及该账号或模型的缓存命中率和 Token 构成。
 
-## 数据与安全
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/usage-dark.png" />
+    <img src="assets/usage.png" alt="最近 7 天的缓存、输入与输出 Token 趋势，明细按普通、Fast 和 Ultrafast 分列 token/s" width="720" />
+  </picture>
+</p>
 
-用量与费用页面只读取本机 Codex 会话日志，美元金额是按官方参考价或自定义价格规则计算的**估算值**，不代表实际账单。官方价目提供多个缓存写入时长时，日志中未区分时长的写入量按 30 分钟档估算。凭据按产品约定明文保存在本机，请勿上传或分享：
+- **速度怎么算？** 每个档位用有效回复的正文 Token 总数除以对应的输出总秒数。统计不含推理和工具等待时间，反映所选时段的平均速度。
+- **“按设置”是什么意思？** 优先使用日志中的实际档位。只有请求设置时，详情会标明“按设置”。两者都没有时归入“档位未知”。
+- **为什么看不到速度？** 缺少有效计时的回复不参加计算。没有可用样本时，详情显示“暂无有效计时”。
+- **费用怎么算？** 应用读取本机会话日志，按官方参考价或自定义价格规则估算美元费用。实际扣费以服务商账单为准。
 
-| 平台    | 数据位置                                                                 |
-| ------- | ------------------------------------------------------------------------ |
-| Windows | 安装目录或可执行文件同级的 `data/app.json`                               |
-| macOS   | `~/Library/Application Support/io.github.irasutoya.codex-tools/app.json` |
+<details>
+<summary>查看单个模型的速度样本和 Token 明细</summary>
 
-激活第三方账号后，API Key 还会写入 Codex 的 `auth.json`。可用 `CODEX_TOOLS_DATA_DIR` 覆盖数据目录。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/detail-dark.png" />
+    <img src="assets/detail.png" alt="模型详情，展示各档位的平均速度、有效回复数、按设置归类的样本数和 Token 构成" width="720" />
+  </picture>
+</p>
+
+</details>
+
+## 会话管理
+
+在「会话」中按标题或项目路径搜索，切换「活跃」和「已归档」查看记录。
+
+| 要做的事               | 操作前的准备                                                                              |
+| ---------------------- | ----------------------------------------------------------------------------------------- |
+| 归档、取消归档或删除   | 从 Codex Tools 启动 Codex，等待连接成功。相关会话正在运行或无法确认状态时，操作会被拦截。 |
+| 切换服务后修复会话归属 | 确认目标连接，完全退出 Codex，再点击「修复 N 条」。应用会批量更新已识别会话的服务商信息。 |
+
+> [!WARNING]
+> 永久删除会同时删除确认框中列出的派生会话，无法恢复。已记录的历史 Token 用量会保留。如果只是想收起会话，请用「归档」。
+
+<details>
+<summary>查看会话列表和批量修复入口</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sessions-dark.png" />
+    <img src="assets/sessions.png" alt="会话列表，显示活跃与已归档标签、服务商、归档和删除按钮，以及待修复的会话数" width="720" />
+  </picture>
+</p>
+
+</details>
+
+## 配置与数据
+
+**账号凭据和 API Key 以明文保存在本机。** 请勿分享 `app.json`、`auth.json`、用量数据库 `usage.sqlite3` 或会话日志。登录和刷新官方凭据需要连接 OpenAI，测试或使用第三方服务时，请求会发送给所选服务商。
+
+`app.json` 和 `usage.sqlite3` 默认保存在下列目录。
+
+| 平台    | Codex Tools 数据位置                                            |
+| ------- | --------------------------------------------------------------- |
+| Windows | 安装目录或可执行文件同级的 `data`                               |
+| macOS   | `~/Library/Application Support/io.github.irasutoya.codex-tools` |
+
+`CODEX_TOOLS_DATA_DIR` 可覆盖应用数据目录，`CODEX_HOME` 指定 Codex 配置目录（默认 `~/.codex`），`CODEX_BIN` 指定 Codex CLI 路径。
+
+<details>
+<summary>切换连接时会改动哪些 Codex 配置？</summary>
+
+- 启用第三方服务时，应用在 `config.toml` 中配置 `model_providers.custom` 并切换到该服务。直连时，`auth.json` 写入服务 API Key。使用 Chat Completions 转换时，写入本机代理凭据。
+- 切回 OpenAI 账号时，应用移除受管的 `custom` 配置，写入所选账号凭据，保留 MCP、Skills、Hooks 和沙箱等其他配置。
+
+</details>
 
 ## 本地开发
 
-需要 Bun 1.4、Rust 1.85+ 及当前平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)（Windows 另需 WebView2、NSIS；macOS 需 Xcode CLT）。
+项目使用 Tauri 2、Rust 和 React。开发需要 Bun 1.4.2、Rust 1.85+ 和当前平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。Windows 打包还需要 WebView2 和 NSIS，macOS 需要 Xcode Command Line Tools。
 
 ```shell
 git clone https://github.com/x1aomu2/codex-tools.git
@@ -103,26 +145,14 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-提交前运行完整检查：
+| 命令                     | 用途                                               |
+| ------------------------ | -------------------------------------------------- |
+| `bun run check`          | 执行版本、格式和静态检查，运行前后端测试并构建前端 |
+| `bun run dist:win`       | 在 Windows 上生成 x64 安装包                       |
+| `bun run dist:mac:arm64` | 在 macOS 上生成 Apple Silicon 应用和 DMG           |
 
-```shell
-bun run check
-cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml --locked
-```
+## 反馈与许可证
 
-本地打包（Windows x64 输出 NSIS 安装包，macOS 输出 DMG）：
+欢迎通过 [Issues](https://github.com/x1aomu2/codex-tools/issues) 反馈问题。提交前请移除 API Key、OAuth Token、`auth.json`、`credentials.json` 和会话正文等敏感信息。
 
-```shell
-bun run dist:win
-bun run dist:mac:arm64
-```
-
-## 项目状态
-
-项目仍处于早期预览阶段。请在 [Issues](https://github.com/x1aomu2/codex-tools/issues) 中报告问题，提交前请移除 API Key、OAuth token、`auth.json`、`credentials.json` 与会话正文。
-
-## 许可证
-
-[GPL-3.0](LICENSE)
+本项目采用 [GPL-3.0](LICENSE) 许可证。
