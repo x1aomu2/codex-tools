@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { createPortal } from "react-dom"
+import { Menu } from "@base-ui/react/menu"
 import { ClipboardPasteIcon, Copy01Icon } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 
@@ -7,18 +7,16 @@ import { floatingSurfaceStyles } from "@/components/ui/overlay-styles"
 import { toast } from "@/components/ui/toast"
 import { readClipboardText, writeClipboardText } from "@/lib/clipboard"
 import {
-  clampMenuPosition,
   editableMenuAvailability,
   editableTargetKind,
-  replaceTextSelection,
+  fitPaste,
   selectedTextFromRange,
 } from "@/lib/editable-context-menu"
 import { cn } from "@/lib/utils"
 
-const MENU_WIDTH = 160
-const MENU_HEIGHT = 88
-
 type TextControlSnapshot = {
+  value: string
+  inputType: string
   kind: "input" | "textarea"
   element: HTMLInputElement | HTMLTextAreaElement
   start: number
@@ -31,14 +29,15 @@ type ContentEditableSnapshot = {
   kind: "contenteditable"
   element: HTMLElement
   range: Range
+  text: string
   selectedText: string
 }
 
 type EditableSnapshot = TextControlSnapshot | ContentEditableSnapshot
 
 type MenuState = {
-  x: number
-  y: number
+  id: number
+  anchor: { getBoundingClientRect: () => DOMRect }
   snapshot: EditableSnapshot
 }
 
@@ -51,11 +50,7 @@ function snapshotEditableTarget(target: EventTarget | null) {
     tagName: element.tagName,
     inputType: element instanceof HTMLInputElement ? element.type : undefined,
     isContentEditable: element.isContentEditable,
-    disabled:
-      element instanceof HTMLInputElement ||
-      element instanceof HTMLTextAreaElement
-        ? element.disabled
-        : false,
+    disabled: element.matches(":disabled"),
   })
   if (!kind) return null
 
@@ -63,14 +58,22 @@ function snapshotEditableTarget(target: EventTarget | null) {
     element instanceof HTMLInputElement ||
     element instanceof HTMLTextAreaElement
   ) {
-    const start = element.selectionStart ?? element.value.length
-    const end = element.selectionEnd ?? start
+    const { value, type: inputType, selectionStart, selectionEnd } = element
+    // Email inputs expose no range. Never guess a cursor in existing text.
+    if ((selectionStart == null || selectionEnd == null) && value) return null
+    const start = selectionStart ?? 0
+    const end = selectionEnd ?? start
     return {
       kind: element instanceof HTMLInputElement ? "input" : "textarea",
       element,
+      value,
+      inputType,
       start,
       end,
-      selectedText: selectedTextFromRange(element.value, start, end),
+      selectedText:
+        inputType === "password"
+          ? ""
+          : selectedTextFromRange(value, start, end),
       readOnly: element.readOnly,
     } satisfies TextControlSnapshot
   }
@@ -93,6 +96,7 @@ function snapshotEditableTarget(target: EventTarget | null) {
     kind: "contenteditable",
     element,
     range,
+    text: element.textContent,
     selectedText: range.toString(),
   } satisfies ContentEditableSnapshot
 }
@@ -112,23 +116,41 @@ function pasteIntoTextControl(
   snapshot: TextControlSnapshot,
   insertion: string
 ) {
-  const { element, start, end } = snapshot
-  const next = replaceTextSelection(element.value, start, end, insertion)
-  const prototype =
-    element instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype
-  Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(
-    element,
-    next.value
+  const { element, start, end, value, inputType } = snapshot
+  if (
+    element.readOnly ||
+    element.matches(":disabled") ||
+    element.type !== inputType ||
+    (element.selectionStart != null &&
+      (element.selectionStart !== start || element.selectionEnd !== end)) ||
+    element.value !== value
   )
+    return
+  const text = fitPaste(
+    element instanceof HTMLTextAreaElement
+      ? insertion.replace(/\r\n?/g, "\n")
+      : insertion.replace(/[\r\n]/g, ""),
+    element.maxLength,
+    value.length - (end - start)
+  )
+  if (!text) return
   element.focus({ preventScroll: true })
-  try {
-    element.setSelectionRange(next.caret, next.caret)
-  } catch {
-    // Some text-like input types do not expose a selectable range.
-  }
-  dispatchEditEvents(element, insertion)
+  if (
+    document.activeElement !== element ||
+    element.value !== value ||
+    element.readOnly
+  )
+    return
+  if (element.selectionStart != null) {
+    element.setRangeText(text, start, end, "end")
+  } else if (!value && element instanceof HTMLInputElement) {
+    // Bypass React's value tracker just as a native edit would.
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value"
+    )!.set!.call(element, text)
+  } else return
+  dispatchEditEvents(element, text)
 }
 
 function pasteIntoContentEditable(
@@ -136,7 +158,18 @@ function pasteIntoContentEditable(
   insertion: string
 ) {
   const { element, range } = snapshot
+  if (
+    !element.isContentEditable ||
+    element.textContent !== snapshot.text ||
+    !element.contains(range.commonAncestorContainer)
+  )
+    return
   element.focus({ preventScroll: true })
+  if (
+    document.activeElement !== element ||
+    element.textContent !== snapshot.text
+  )
+    return
   range.deleteContents()
   const textNode = document.createTextNode(insertion)
   range.insertNode(textNode)
@@ -150,70 +183,41 @@ function pasteIntoContentEditable(
 
 export function EditableContextMenu() {
   const [menu, setMenu] = useState<MenuState | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const copyRef = useRef<HTMLButtonElement>(null)
-  const pasteRef = useRef<HTMLButtonElement>(null)
+  const request = useRef(0)
+  const pendingPaste = useRef<AbortController | null>(null)
+  const popup = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const openMenu = (event: MouseEvent) => {
+      pendingPaste.current?.abort()
       event.preventDefault()
+      const id = ++request.current
       const snapshot = snapshotEditableTarget(event.target)
       if (!snapshot) {
         setMenu(null)
         return
       }
-      const position = clampMenuPosition({
-        x: event.clientX,
-        y: event.clientY,
-        menuWidth: MENU_WIDTH,
-        menuHeight: MENU_HEIGHT,
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-      })
-      setMenu({ ...position, snapshot })
+      const rect = new DOMRect(event.clientX, event.clientY, 0, 0)
+      setMenu({ id, snapshot, anchor: { getBoundingClientRect: () => rect } })
     }
     document.addEventListener("contextmenu", openMenu)
-    return () => document.removeEventListener("contextmenu", openMenu)
+    return () => {
+      pendingPaste.current?.abort()
+      document.removeEventListener("contextmenu", openMenu)
+    }
   }, [])
 
   useEffect(() => {
     if (!menu) return
-    const closeMenu = (event: Event) => {
-      if (
-        event.type === "pointerdown" &&
-        event.target instanceof Node &&
-        menuRef.current?.contains(event.target)
-      ) {
-        return
-      }
-      setMenu(null)
-    }
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenu(null)
-    }
-
-    document.addEventListener("pointerdown", closeMenu, true)
-    document.addEventListener("keydown", closeOnEscape)
+    const closeMenu = () => setMenu(null)
     window.addEventListener("blur", closeMenu)
     window.addEventListener("resize", closeMenu)
     window.addEventListener("scroll", closeMenu, true)
     return () => {
-      document.removeEventListener("pointerdown", closeMenu, true)
-      document.removeEventListener("keydown", closeOnEscape)
       window.removeEventListener("blur", closeMenu)
       window.removeEventListener("resize", closeMenu)
       window.removeEventListener("scroll", closeMenu, true)
     }
-  }, [menu])
-
-  useEffect(() => {
-    if (!menu) return
-    const firstEnabled = menu.snapshot.selectedText
-      ? copyRef.current
-      : menu.snapshot.kind === "contenteditable" || !menu.snapshot.readOnly
-        ? pasteRef.current
-        : null
-    ;(firstEnabled ?? menuRef.current)?.focus()
   }, [menu])
 
   if (!menu) return null
@@ -225,10 +229,15 @@ export function EditableContextMenu() {
   })
 
   const copy = async () => {
-    if (!canCopy) return
+    const target = menu.snapshot.element
+    if (
+      !canCopy ||
+      !target.isConnected ||
+      (target instanceof HTMLInputElement && target.type === "password")
+    )
+      return
     try {
       await writeClipboardText(menu.snapshot.selectedText)
-      setMenu(null)
     } catch {
       toast.add({ title: "无法复制到剪贴板", type: "error" })
     }
@@ -236,77 +245,130 @@ export function EditableContextMenu() {
 
   const paste = async () => {
     if (!canPaste) return
+    pendingPaste.current?.abort()
+    const controller = new AbortController()
+    pendingPaste.current = controller
+    const cancel = () => controller.abort()
+    const options = { capture: true, signal: controller.signal }
+    // Menu dismissal can transiently focus BODY. An explicit click or a
+    // different focus target invalidates the paste even if focus later returns.
+    document.addEventListener("pointerdown", cancel, options)
+    document.addEventListener("click", cancel, options)
+    document.addEventListener("keydown", cancel, options)
+    menu.snapshot.element.addEventListener(
+      "blur",
+      (event) => {
+        if (!(
+          event instanceof FocusEvent &&
+          event.relatedTarget instanceof Node &&
+          popup.current?.contains(event.relatedTarget)
+        ))
+          cancel()
+      },
+      { signal: controller.signal }
+    )
+    window.addEventListener("blur", cancel, { signal: controller.signal })
+    document.addEventListener(
+      "focusin",
+      (event) => {
+        const target = event.target
+        if (
+          target instanceof Node &&
+          target !== menu.snapshot.element &&
+          !menu.snapshot.element.contains(target) &&
+          !popup.current?.contains(target)
+        )
+          cancel()
+      },
+      options
+    )
     try {
       const insertion = await readClipboardText()
+      const active = document.activeElement
+      if (
+        !insertion ||
+        controller.signal.aborted ||
+        request.current !== menu.id ||
+        (active &&
+          active !== document.body &&
+          active !== menu.snapshot.element &&
+          !popup.current?.contains(active)) ||
+        !menu.snapshot.element.isConnected
+      )
+        return
       if (menu.snapshot.kind === "contenteditable") {
         pasteIntoContentEditable(menu.snapshot, insertion)
       } else {
         pasteIntoTextControl(menu.snapshot, insertion)
       }
-      setMenu(null)
     } catch {
-      toast.add({ title: "无法读取剪贴板", type: "error" })
+      if (!controller.signal.aborted)
+        toast.add({ title: "无法读取剪贴板", type: "error" })
+    } finally {
+      controller.abort()
+      if (pendingPaste.current === controller) pendingPaste.current = null
     }
-  }
-
-  const focusOtherItem = (event: React.KeyboardEvent) => {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
-    event.preventDefault()
-    const enabledItems = [copyRef.current, pasteRef.current].filter(
-      (item): item is HTMLButtonElement => Boolean(item && !item.disabled)
-    )
-    if (enabledItems.length === 0) return
-    const currentIndex = enabledItems.indexOf(
-      document.activeElement as HTMLButtonElement
-    )
-    const delta = event.key === "ArrowDown" ? 1 : -1
-    enabledItems[
-      (currentIndex + delta + enabledItems.length) % enabledItems.length
-    ]?.focus()
   }
 
   const itemStyles =
     "flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm outline-none select-none transition-colors duration-150 ease-[var(--motion-ease-out)] hover:bg-accent focus-visible:bg-accent focus-visible:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+  const itemClassName = cn(
+    itemStyles,
+    "data-disabled:pointer-events-none data-disabled:opacity-50"
+  )
 
-  return createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label="编辑菜单"
-      tabIndex={-1}
-      className={cn(
-        "fixed z-50 w-40 rounded-2xl p-1 outline-none",
-        floatingSurfaceStyles
-      )}
-      style={{ left: menu.x, top: menu.y }}
-      onKeyDown={focusOtherItem}
-      onContextMenu={(event) => event.preventDefault()}
+  const surfaceStyles = cn(
+    "fixed z-50 w-40 rounded-2xl p-1 outline-none",
+    floatingSurfaceStyles
+  )
+  // A single document listener also covers fields in portalled dialogs.
+  // A non-modal menu keeps outside clicks available to the underlying form.
+  return (
+    <Menu.Root
+      key={menu.id}
+      defaultOpen
+      modal={false}
+      onOpenChange={(open) => {
+        if (!open) setMenu((current) => (current === menu ? null : current))
+      }}
     >
-      <button
-        ref={copyRef}
-        type="button"
-        role="menuitem"
-        className={itemStyles}
-        disabled={!canCopy}
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={() => void copy()}
-      >
-        <HugeiconsIcon icon={Copy01Icon} className="size-4" />
-        复制
-      </button>
-      <button
-        ref={pasteRef}
-        type="button"
-        role="menuitem"
-        className={itemStyles}
-        disabled={!canPaste}
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={() => void paste()}
-      >
-        <HugeiconsIcon icon={ClipboardPasteIcon} className="size-4" />
-        粘贴
-      </button>
-    </div>,
-    document.body
+      <Menu.Portal>
+        <Menu.Positioner
+          anchor={menu.anchor}
+          positionMethod="fixed"
+          align="start"
+          side="bottom"
+          collisionPadding={8}
+          className={surfaceStyles}
+        >
+          <Menu.Popup
+            ref={popup}
+            aria-label="编辑菜单"
+            className="outline-none"
+          >
+            <Menu.Item
+              nativeButton
+              render={<button type="button" />}
+              className={itemClassName}
+              disabled={!canCopy}
+              onClick={() => void copy()}
+            >
+              <HugeiconsIcon icon={Copy01Icon} className="size-4" />
+              复制
+            </Menu.Item>
+            <Menu.Item
+              nativeButton
+              render={<button type="button" />}
+              className={itemClassName}
+              disabled={!canPaste}
+              onClick={() => void paste()}
+            >
+              <HugeiconsIcon icon={ClipboardPasteIcon} className="size-4" />
+              粘贴
+            </Menu.Item>
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
   )
 }

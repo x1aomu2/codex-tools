@@ -9,6 +9,14 @@ use std::{
 
 mod recovery;
 
+// Only the Windows simulation may briefly see names after a successful
+// rename or unlink. Never delay a successful cleanup or the native macOS path.
+const CLEANUP_RETRY_MS: &[u64] = if cfg!(windows) {
+    &[5, 15, 40, 100, 200]
+} else {
+    &[]
+};
+
 #[cfg(target_os = "macos")]
 pub(super) fn recover_pending(
     home: &Path,
@@ -212,6 +220,7 @@ fn publish_if_absent_with(
     let mut output = match create_private_file(target) {
         Ok(output) => output,
         Err(error) => {
+            drop(input);
             pending.finish();
             return Err(error.into());
         }
@@ -667,7 +676,46 @@ mod tests {
             assert_eq!(fs::read(&live).unwrap(), b"replacement");
             assert_eq!(fs::read(&retained).unwrap(), b"original+late append");
             assert!(retained.starts_with(temp.path()));
-            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+            let preserved = if swap_supported {
+                assert_eq!(retained, staged);
+                staged
+            } else {
+                let directory = retained.parent().unwrap();
+                assert_eq!(retained, directory.join("original"));
+                directory.to_owned()
+            };
+            let mut expected = vec![(live, false), (preserved, !swap_supported)];
+            expected.sort_unstable();
+            let snapshot = || {
+                let mut entries = fs::read_dir(temp.path())
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry?;
+                        Ok((entry.path(), entry.file_type()?.is_dir()))
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+                    .unwrap();
+                entries.sort_unstable();
+                entries
+            };
+            let first = snapshot();
+            if first != expected {
+                eprintln!(
+                    "first snapshot mismatch: swap_supported={swap_supported}, first={first:?}"
+                );
+            }
+            let mut entries = first.clone();
+            for &delay in CLEANUP_RETRY_MS {
+                if entries == expected {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                entries = snapshot();
+            }
+            assert_eq!(
+                entries, expected,
+                "swap_supported={swap_supported}, first={first:?}"
+            );
         }
     }
 
@@ -962,14 +1010,99 @@ mod tests {
         // Model an old receipt left behind after copy completion.
         let prepared = pending.prepared();
         drop(pending);
-        crate::storage::remove_created_file_if_unchanged(&target, |path| {
-            Ok(fs::read(path)? == history)
-        })
+        crate::storage::remove_created_file_if_unchanged(
+            &target,
+            |_| {},
+            |path| Ok(fs::read(path)? == history),
+        )
         .unwrap();
 
         recovery::recover(temp.path(), || Ok(true), publish_without_rename).unwrap();
         assert!(!target.exists());
         assert!(!prepared.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completed_copy_keeps_its_lock_until_all_record_files_are_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for blocked in ["prepared", "writer.json", "finished.json"] {
+            let temp = tempfile::tempdir().unwrap();
+            let staged = temp.path().join("fixture-source");
+            let target = temp.path().join("thread_history_1.sqlite");
+            fs::write(&staged, b"history").unwrap();
+            let mut pending = recovery::PendingWrite::copy(&staged, &target).unwrap();
+            let directory = pending.prepared().parent().unwrap().to_owned();
+            let mut output = create_private_file(&target).unwrap();
+            pending.claim(&output).unwrap();
+            output.write_all(b"history").unwrap();
+            drop(output);
+
+            let deny_delete = |name: &str| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1) // FILE_SHARE_READ, no FILE_SHARE_DELETE
+                    .open(directory.join(name))
+                    .unwrap()
+            };
+            let active = deny_delete("pending.json");
+            pending.finish();
+            drop(pending);
+            drop(active);
+            let locked = deny_delete(blocked);
+            fs::write(&target, b"external change").unwrap();
+            let recover = || {
+                recovery::recover(
+                    temp.path(),
+                    || panic!("completed records must never be replayed"),
+                    publish_without_rename,
+                )
+                .unwrap();
+            };
+            recover();
+            assert!(!directory.join("pending.json").exists());
+            assert!(directory.join(blocked).is_file());
+            assert!(directory.join("finished.json").is_file(), "{blocked}");
+            assert!(directory.join("lock").is_file(), "{blocked}");
+            drop(locked);
+            recover();
+            assert!(!directory.exists(), "{blocked}");
+            assert_eq!(fs::read(&target).unwrap(), b"external change");
+        }
+    }
+
+    #[test]
+    fn missing_lock_only_tolerates_retired_records_without_an_active_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("fixture-source");
+        let target = temp.path().join("thread_history_1.sqlite");
+        fs::write(&staged, b"history").unwrap();
+        let pending = recovery::PendingWrite::copy(&staged, &target).unwrap();
+        let directory = pending.prepared().parent().unwrap().to_owned();
+        drop(pending);
+        fs::remove_file(directory.join("lock")).unwrap();
+        let recover = || {
+            recovery::recover(
+                temp.path(),
+                || panic!("unlocked records must never be replayed"),
+                publish_without_rename,
+            )
+        };
+        assert!(recover().is_err());
+        fs::rename(
+            directory.join("pending.json"),
+            directory.join("finished.json"),
+        )
+        .unwrap();
+        fs::write(directory.join("original"), b"preserve me").unwrap();
+        recover().unwrap();
+        assert!(!target.exists());
+        assert!(directory.join("finished.json").is_file());
+        assert_eq!(
+            fs::read(directory.join("original")).unwrap(),
+            b"preserve me"
+        );
     }
 
     #[cfg(windows)]

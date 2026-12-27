@@ -606,6 +606,9 @@ pub struct ProviderAccountQuota {
     pub error: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
+    /// Only the current verification request may supply an HTTP status.
+    #[serde(skip)]
+    pub(crate) error_http_status: Option<reqwest::StatusCode>,
     #[serde(default)]
     pub estimates: Vec<QuotaEstimate>,
     /// OpenAI 额度接口返回的重置卡摘要。`None` 表示旧数据或服务没有提供，不能当作 0 张。
@@ -673,7 +676,8 @@ pub struct ResetCreditConsumeResult {
 
 /// 本机依据已记录用量推算出的额度金额。它不是 OpenAI 返回的账单数据，
 /// 因此必须同时保存对应额度窗口的身份，避免跨窗口复用旧结论。
-pub const CURRENT_QUOTA_ESTIMATE_CALCULATION_VERSION: u32 = 1;
+/// v3 排除无法确认账号的跨登录累计差额，旧估算不能沿用。
+pub const CURRENT_QUOTA_ESTIMATE_CALCULATION_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1137,8 +1141,19 @@ pub struct UsageTotals {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutputSpeed {
+    pub tier: String,
+    pub tokens: u64,
+    pub duration_ms: u64,
+    pub samples: u64,
+    pub confirmed: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageRow {
     pub key: String,
+    pub output_speeds: Vec<OutputSpeed>,
     pub model: String,
     pub source_kind: UsageSourceKind,
     pub provider_id: Option<String>,

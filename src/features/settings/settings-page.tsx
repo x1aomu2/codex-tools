@@ -190,6 +190,20 @@ export function SettingsPage({
           <AlertTitle>无法读取设置</AlertTitle>
           <AlertDescription>{sectionError}</AlertDescription>
         </Alert>
+        {section === "unlock" && (
+          <Button
+            className="mt-2"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setLoadError(undefined)
+              onRefresh()
+            }}
+          >
+            <HugeiconsIcon icon={Refresh01Icon} data-icon="inline-start" />
+            重试
+          </Button>
+        )}
       </div>
     )
 

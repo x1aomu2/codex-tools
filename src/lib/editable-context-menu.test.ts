@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest"
 
 import {
-  clampMenuPosition,
   editableMenuAvailability,
   editableTargetKind,
-  replaceTextSelection,
+  fitPaste,
   selectedTextFromRange,
 } from "./editable-context-menu"
 
@@ -26,18 +25,13 @@ describe("editable context menu helpers", () => {
     expect(editableTargetKind({ tagName: "input", disabled: true })).toBeNull()
   })
 
-  it("在光标位置粘贴", () => {
-    expect(replaceTextSelection("abcd", 2, 2, "XY")).toEqual({
-      value: "abXYcd",
-      caret: 4,
-    })
-  })
-
-  it("用粘贴内容替换选区", () => {
-    expect(replaceTextSelection("abcd", 1, 3, "XY")).toEqual({
-      value: "aXYd",
-      caret: 3,
-    })
+  it("按替换后保留的字符数限制粘贴，不拆分代理对", () => {
+    expect(fitPaste("a🙂z", 4, 1)).toBe("a🙂")
+    expect(fitPaste("a🙂z", 3, 1)).toBe("a")
+    expect(fitPaste("🙂", 1, 0)).toBe("")
+    expect(fitPaste("X", 0, 0)).toBe("")
+    expect(fitPaste("X", 1, 2)).toBe("")
+    expect(fitPaste("🙂", -1, 0)).toBe("🙂")
   })
 
   it("复制当前选区，没有选区时禁用复制", () => {
@@ -54,18 +48,5 @@ describe("editable context menu helpers", () => {
     expect(
       editableMenuAvailability({ selectedText: "只读内容", readOnly: true })
     ).toEqual({ canCopy: true, canPaste: false })
-  })
-
-  it("把菜单限制在可视区域内", () => {
-    expect(
-      clampMenuPosition({
-        x: 390,
-        y: 290,
-        menuWidth: 160,
-        menuHeight: 88,
-        viewportWidth: 400,
-        viewportHeight: 300,
-      })
-    ).toEqual({ x: 232, y: 204 })
   })
 })

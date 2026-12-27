@@ -2,7 +2,6 @@ use crate::models::{
     AppError, OfficialAccountSource, QuotaData, QuotaStatus, QuotaWindow, ResetCreditDetailsStatus,
     ResetCreditSummary, StoredOfficialAccount,
 };
-use futures_util::StreamExt;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, RETRY_AFTER, USER_AGENT,
 };
@@ -16,6 +15,7 @@ pub(crate) const DEACTIVATED_WORKSPACE_CODE: &str = "deactivated_workspace";
 #[derive(Debug)]
 pub struct QuotaFetchError {
     pub status: QuotaStatus,
+    pub(crate) http_status: Option<reqwest::StatusCode>,
     pub message: String,
     pub code: Option<String>,
     retryable: bool,
@@ -25,6 +25,7 @@ impl QuotaFetchError {
     pub(crate) fn new(status: QuotaStatus, message: impl Into<String>) -> Self {
         Self {
             status,
+            http_status: None,
             message: message.into(),
             code: None,
             retryable: false,
@@ -34,6 +35,7 @@ impl QuotaFetchError {
     pub(crate) fn retryable(message: impl Into<String>) -> Self {
         Self {
             status: QuotaStatus::Error,
+            http_status: None,
             message: message.into(),
             code: None,
             retryable: true,
@@ -42,6 +44,13 @@ impl QuotaFetchError {
 
     pub fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    pub(crate) fn apply_to(self, snapshot: &mut crate::models::ProviderAccountQuota) {
+        snapshot.status = self.status;
+        snapshot.error_http_status = self.http_status;
+        snapshot.error = Some(self.message);
+        snapshot.error_code = self.code;
     }
 }
 
@@ -324,6 +333,7 @@ pub(crate) fn classify_http_error(
     };
     QuotaFetchError {
         status: quota_status,
+        http_status: Some(status),
         message,
         code,
         retryable: false,
@@ -359,10 +369,7 @@ fn extract_error_code(payload: &Value) -> Option<String> {
 }
 
 pub(crate) async fn read_optional_error_json(response: reqwest::Response) -> Option<Value> {
-    read_response_bytes(response)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    read_bounded_json(response).await.ok()
 }
 
 fn parse_plan_type(payload: &Value) -> Option<String> {
@@ -386,28 +393,21 @@ fn should_send_account_id(account: &StoredOfficialAccount) -> bool {
 pub(crate) async fn read_bounded_json(
     response: reqwest::Response,
 ) -> Result<Value, QuotaFetchError> {
-    let bytes = read_response_bytes(response).await?;
+    let bytes =
+        crate::provider_http::read_response_body_limited(response, MAX_QUOTA_RESPONSE_BYTES)
+            .await
+            .map_err(|_| {
+                // Never forward upstream errors that may include the request URL.
+                QuotaFetchError::new(
+                    QuotaStatus::Error,
+                    format!(
+                        "无法完整读取 OpenAI 额度响应（上限 {} KiB）",
+                        MAX_QUOTA_RESPONSE_BYTES / 1024
+                    ),
+                )
+            })?;
     serde_json::from_slice(&bytes)
         .map_err(|_| QuotaFetchError::new(QuotaStatus::Error, "OpenAI 额度接口没有返回有效 JSON"))
-}
-
-pub(crate) async fn read_response_bytes(
-    response: reqwest::Response,
-) -> Result<Vec<u8>, QuotaFetchError> {
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|_| QuotaFetchError::new(QuotaStatus::Error, "无法读取 OpenAI 额度响应"))?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_QUOTA_RESPONSE_BYTES {
-            return Err(QuotaFetchError::new(
-                QuotaStatus::Error,
-                "OpenAI 额度响应内容过大",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 #[derive(Debug)]
@@ -510,6 +510,60 @@ mod tests {
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    fn streamed_response(chunks: Vec<std::io::Result<Vec<u8>>>) -> reqwest::Response {
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let response = reqwest::Response::from(axum::http::Response::new(body));
+        assert_eq!(response.content_length(), None);
+        response
+    }
+
+    #[tokio::test]
+    async fn quota_body_limit_applies_to_both_fixed_and_streamed_json() {
+        let padded = |size| {
+            let mut bytes = b"{}".to_vec();
+            bytes.resize(size, b' ');
+            bytes
+        };
+        for size in [MAX_QUOTA_RESPONSE_BYTES, MAX_QUOTA_RESPONSE_BYTES + 1] {
+            let mut first = padded(size);
+            let last = first.split_off(size - 1);
+            let fixed = reqwest::Response::from(axum::http::Response::new(padded(size)));
+            assert_eq!(fixed.content_length(), Some(size as u64));
+            for response in [fixed, streamed_response(vec![Ok(first), Ok(last)])] {
+                let result = read_bounded_json(response).await;
+                if size == MAX_QUOTA_RESPONSE_BYTES {
+                    assert_eq!(result.unwrap(), json!({}));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.status, QuotaStatus::Error);
+                    assert!(!error.is_retryable());
+                    assert!(error.message.contains("256 KiB"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_body_rejects_incomplete_and_invalid_payloads_without_leaking_details() {
+        let interrupted = || {
+            streamed_response(vec![
+                Ok(b"{}".to_vec()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "private-fixture",
+                )),
+            ])
+        };
+        let error = read_bounded_json(interrupted()).await.unwrap_err();
+        assert_eq!(error.status, QuotaStatus::Error);
+        assert!(!error.is_retryable());
+        assert!(!error.message.contains("private-fixture"));
+        assert!(read_optional_error_json(interrupted()).await.is_none());
+        let invalid = streamed_response(vec![Ok(vec![0xff])]);
+        let error = read_bounded_json(invalid).await.unwrap_err();
+        assert!(error.message.contains("有效 JSON"));
+    }
 
     fn serve_usage_response(
         body: &'static str,
@@ -651,6 +705,10 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.status, QuotaStatus::Unauthorized);
+        assert_eq!(
+            error.http_status,
+            Some(reqwest::StatusCode::PAYMENT_REQUIRED)
+        );
         assert_eq!(error.code.as_deref(), Some(DEACTIVATED_WORKSPACE_CODE));
         assert!(error.message.contains("工作区已停用"));
         assert!(error.message.contains("HTTP 402"));

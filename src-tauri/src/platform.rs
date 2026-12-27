@@ -10,9 +10,8 @@ pub fn codex_cli_command() -> Command {
 
 /// 根据已配置的 Codex Desktop 路径定位其内置 CLI。
 ///
-/// `CODEX_BIN` 始终优先，便于显式指定独立 CLI。配置了桌面程序时不能静默回退
-/// 到 PATH：否则自定义安装缺失 `resources/codex.exe` 会退化为难以定位的
-/// `program not found`，甚至可能调用另一套 Codex。
+/// 历史迁移只使用与桌面程序配套的 CLI，不采用常规命令的 `CODEX_BIN`
+/// 或 PATH 回退，避免其他版本重建不兼容的历史数据。
 pub fn codex_cli_command_for_app(configured_app: Option<&str>) -> Result<Command, String> {
     let configured_app = configured_app.ok_or_else(|| {
         "无法定位 Codex 内置 CLI：未配置 Codex Desktop 路径，历史迁移已停止。".to_owned()
@@ -283,16 +282,31 @@ pub fn codex_app_found(configured: Option<&str>) -> bool {
 
 /// Codex 桌面应用或 CLI 当前是否在运行，用于降低认证、配置和会话文件
 /// 与 Codex 并发改写的风险。
-pub fn codex_app_running(configured: Option<&str>) -> bool {
+pub fn codex_app_running(configured: Option<&str>) -> Result<bool, crate::models::AppError> {
     codex_running_check(configured)()
 }
 
-pub(crate) fn codex_running_check(configured: Option<&str>) -> impl Fn() -> bool + use<> {
+pub(crate) fn codex_running_check(
+    configured: Option<&str>,
+) -> impl Fn() -> Result<bool, crate::models::AppError> + use<> {
     let app_path = codex_app_path(configured);
     let cli_path = resolve_codex_cli(|| app_path.clone());
-    move || codex_paths_running(app_path.as_deref(), Path::new(&cli_path))
+    move || {
+        #[cfg(windows)]
+        return codex_paths_running(app_path.as_deref(), Path::new(&cli_path)).map_err(|error| {
+            crate::models::AppError::Internal(format!(
+                "无法确认 Codex 运行状态，已暂停写入：{error}"
+            ))
+        });
+        #[cfg(not(windows))]
+        Ok(codex_paths_running(
+            app_path.as_deref(),
+            Path::new(&cli_path),
+        ))
+    }
 }
 
+#[cfg(not(windows))]
 fn codex_paths_running(app_path: Option<&Path>, cli_path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -303,22 +317,7 @@ fn codex_paths_running(app_path: Option<&Path>, cli_path: &Path) -> bool {
             .into_iter()
             .any(process_named_running)
     }
-    #[cfg(windows)]
-    {
-        let mut names: Vec<&str> = Vec::with_capacity(5);
-        if let Some(name) = app_path
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-        {
-            names.push(name);
-        }
-        if let Some(name) = cli_path.file_name().and_then(|name| name.to_str()) {
-            names.push(name);
-        }
-        names.extend(["Codex.exe", "codex.exe", "ChatGPT.exe"]);
-        names.dedup();
-        any_process_named_running(names)
-    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = (app_path, cli_path);
@@ -649,41 +648,77 @@ fn windows_codex_exe_from_registry() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn any_process_named_running<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+fn codex_paths_running(app_path: Option<&Path>, cli_path: &Path) -> windows::core::Result<bool> {
+    let mut names: Vec<&str> = Vec::with_capacity(5);
+    if let Some(name) = app_path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    {
+        names.push(name);
+    }
+    if let Some(name) = cli_path.file_name().and_then(|name| name.to_str()) {
+        names.push(name);
+    }
+    names.extend(["Codex.exe", "codex.exe", "ChatGPT.exe"]);
+    names.dedup();
+    any_process_named_running(names)
+}
+
+#[cfg(windows)]
+fn process_entry_available(result: windows::core::Result<()>) -> windows::core::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error.code() == windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_end_of_process_list_is_a_negative_result() {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES};
+    assert!(process_entry_available(Ok(())).unwrap());
+    assert!(!process_entry_available(Err(ERROR_NO_MORE_FILES.into())).unwrap());
+    assert!(process_entry_available(Err(ERROR_ACCESS_DENIED.into())).is_err());
+}
+
+#[cfg(windows)]
+fn any_process_named_running<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> windows::core::Result<bool> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
     let names: Vec<String> = names.into_iter().map(|n| n.to_uppercase()).collect();
-    if names.is_empty() {
-        return false;
-    }
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return false;
-    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    let mut found = false;
-    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
-        loop {
-            let exe = {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&entry.szExeFile[..len]).to_uppercase()
-            };
+    let result = (|| {
+        let mut step = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while process_entry_available(step)? {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_uppercase();
             if names.contains(&exe) {
-                found = true;
-                break;
+                return Ok(true);
             }
-            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
-                break;
-            }
+            step = unsafe { Process32NextW(snapshot, &mut entry) };
         }
-    }
+        Ok(false)
+    })();
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(snapshot) };
-    found
+    result
 }
 
 pub fn os_name() -> &'static str {

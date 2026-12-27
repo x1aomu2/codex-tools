@@ -650,7 +650,7 @@ pub(crate) fn saved_chat_proxy_key(
             "本机代理与当前 Codex 配置不匹配，请在设置中重新应用当前服务配置。".into(),
         )
     };
-    let doc = parse_config_document(&read_optional(&home.join("config.toml"))?)?;
+    let doc = read_config_document(home)?;
     let custom = doc
         .get("model_providers")
         .and_then(|p| p.get(MANAGED_PROVIDER_ID))
@@ -916,13 +916,20 @@ fn candidate_models(provider: &ProviderProfile) -> Vec<String> {
     }
 }
 
+pub(crate) enum BackgroundModelRefresh {
+    Unchanged,
+    Updated,
+    #[cfg(windows)]
+    Unconfirmed(AppError),
+}
+
 pub(crate) fn refresh_background_model_files(
     store: &crate::storage::Store,
     home: &Path,
     provider: &ProviderProfile,
     expected_url: &str,
     catalog_changed: bool,
-) -> Result<bool, AppError> {
+) -> Result<BackgroundModelRefresh, AppError> {
     refresh_background_model_files_with(
         store,
         home,
@@ -940,7 +947,8 @@ fn refresh_background_model_files_with(
     expected_url: &str,
     catalog_changed: bool,
     write_config: impl Fn(&Path, &[u8], &[u8]) -> anyhow::Result<crate::storage::ConditionalWrite>,
-) -> Result<bool, AppError> {
+) -> Result<BackgroundModelRefresh, AppError> {
+    use crate::storage::ConditionalWrite;
     let config = home.join("config.toml");
     let managed = store.last_managed_model()?;
     let candidates = candidate_models(provider);
@@ -948,19 +956,15 @@ fn refresh_background_model_files_with(
         .as_deref()
         .filter(|model| !candidates.iter().any(|m| m == model));
     if !catalog_changed && retired.is_none() {
-        return Ok(false);
+        return Ok(BackgroundModelRefresh::Unchanged);
     }
     let catalog = model_unlock::build_model_catalog_with_windows_for_provider(provider, home);
-    let mut patch = None;
-    if let Some(previous) = managed.as_deref() {
-        let original = read_optional(&config)?;
-        let mut document = parse_config_document(&original)?;
+    let matches_managed = |document: &DocumentMut, model: &str| {
         let table = document
             .get("model_providers")
             .and_then(|item| item.get(MANAGED_PROVIDER_ID));
         let catalog_path = format!("{MODEL_CATALOG_DIR}/{MODEL_CATALOG_FILE}");
-        if (retired.is_some() || original.contains(SAVED_EFFORT_COMMENT))
-            && document.get("model").and_then(Item::as_str) == Some(previous)
+        document.get("model").and_then(Item::as_str) == Some(model)
             && document.get("model_provider").and_then(Item::as_str) == Some(MANAGED_PROVIDER_ID)
             && document.get("model_catalog_json").and_then(Item::as_str)
                 == Some(catalog_path.as_str())
@@ -968,6 +972,13 @@ fn refresh_background_model_files_with(
                 == Some(provider.name.trim())
             && table.and_then(|t| t.get("base_url")).and_then(Item::as_str)
                 == Some(expected_url.trim_end_matches('/'))
+    };
+    let mut patch = None;
+    if let Some(previous) = managed.as_deref() {
+        let original = read_optional(&config)?;
+        let mut document = parse_config_document(&original)?;
+        if (retired.is_some() || original.contains(SAVED_EFFORT_COMMENT))
+            && matches_managed(&document, previous)
         {
             let next = effective_provider_model(&document, &candidates)?;
             if retired.is_some() {
@@ -988,12 +999,12 @@ fn refresh_background_model_files_with(
         }
     }
     if !catalog_changed && patch.is_none() {
-        return Ok(false);
+        return Ok(BackgroundModelRefresh::Unchanged);
     }
     crate::activation::ensure_codex_stopped(store)?;
     let Some((original, rendered, next)) = patch else {
         model_unlock::write_model_catalog(home, &catalog)?;
-        return Ok(true);
+        return Ok(BackgroundModelRefresh::Updated);
     };
     let previous_catalog = OptionalFileSnapshot::capture(
         home.join(MODEL_CATALOG_DIR).join(MODEL_CATALOG_FILE),
@@ -1001,30 +1012,94 @@ fn refresh_background_model_files_with(
         "Codex 模型目录超过 16 MB，程序已停止读取以避免占用过多内存。",
     )?;
     model_unlock::write_model_catalog(home, &catalog)?;
-    let replace_config = |from: &str, to: &str| {
-        if write_config(&config, from.as_bytes(), to.as_bytes())?.confirm_publication(&config) {
-            Ok(())
-        } else {
-            Err(AppError::StaleOperation)
+    let confirm = |write: ConditionalWrite| match write {
+        #[cfg(windows)]
+        ConditionalWrite::ConfigUnconfirmed(reason) => Err(AppError::Internal(reason)),
+        _ if write.confirm_publication(&config) => Ok(()),
+        _ => Err(AppError::StaleOperation),
+    };
+    let write = write_config(&config, original.as_bytes(), rendered.as_bytes());
+    // Recheck the managed fields on one pinned handle. An unreadable edit
+    // does not prove that the newly published model is no longer in use.
+    #[cfg(windows)]
+    let still_managed = |model: &str| -> Result<bool, AppError> {
+        use std::io::Read;
+        let file = match crate::storage::open_replaced_config(&config) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            file => file?,
+        };
+        let mut text = String::new();
+        file.take(MAX_CODEX_CONFIG_BYTES + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_CODEX_CONFIG_BYTES {
+            return Err(AppError::InvalidConfig("Codex 配置文件超过 2 MB。".into()));
+        }
+        Ok(matches_managed(&parse_config_document(&text)?, model))
+    };
+    #[cfg(windows)]
+    let write = {
+        let edited = matches!(write, Ok(ConditionalWrite::ConfigEdited))
+            || matches!(&write, Err(error) if error.is::<crate::storage::EditedConfigWithBackup>());
+        match edited.then(|| still_managed(&next)) {
+            None | Some(Ok(false)) => write,
+            Some(check) => {
+                let mut reason = match check {
+                    Ok(_) => "配置发布后又被编辑，已保留外部改动和当前模型目录。".to_owned(),
+                    Err(error) => {
+                        format!("配置发布后无法核对外部改动，已保留当前模型目录：{error}。")
+                    }
+                };
+                if let Err(error) = write {
+                    reason.push_str(&error.to_string());
+                }
+                Ok(ConditionalWrite::ConfigUnconfirmed(reason))
+            }
         }
     };
-    let commit = replace_config(&original, &rendered).and_then(|()| {
-        store.save_last_managed_model(Some(next)).map_err(|error| {
-            match replace_config(&rendered, &original) {
+    #[cfg(windows)]
+    if let Ok(ConditionalWrite::ConfigUnconfirmed(mut reason)) = write {
+        // The OS committed the rename. Keep catalog, provider cache and marker
+        // together, surface the uncertainty and never republish over a possible edit.
+        if let Err(error) = store.save_last_managed_model(Some(next)) {
+            tracing::warn!("配置已替换，默认模型标记未保存");
+            reason = format!("{reason}；默认模型标记保存失败：{error}");
+        }
+        return Ok(BackgroundModelRefresh::Unconfirmed(AppError::Internal(
+            reason,
+        )));
+    }
+    let error = match write.map_err(AppError::from).and_then(confirm) {
+        Err(error) => error,
+        Ok(()) => {
+            let Err(error) = store.save_last_managed_model(Some(next.clone())) else {
+                return Ok(BackgroundModelRefresh::Updated);
+            };
+            let rollback = write_config(&config, rendered.as_bytes(), original.as_bytes());
+            #[cfg(windows)]
+            if !matches!(&rollback, Ok(write) if write.written())
+                && !matches!(still_managed(&next), Ok(false))
+            {
+                tracing::warn!("默认模型标记未保存，配置回滚未完成，已保留对应模型目录");
+                let detail = match &rollback {
+                    Err(error) => error.to_string(),
+                    Ok(ConditionalWrite::ConfigUnconfirmed(reason)) => reason.clone(),
+                    _ => String::new(),
+                };
+                return Ok(BackgroundModelRefresh::Unconfirmed(AppError::Internal(
+                    format!("{error}；默认模型回滚未完成，请核对当前配置。{detail}"),
+                )));
+            }
+            match rollback.map_err(AppError::from).and_then(confirm) {
                 Ok(()) => error,
                 Err(rollback) => {
                     AppError::Internal(format!("{error}；默认模型回滚失败：{rollback}"))
                 }
             }
-        })
-    });
-    if let Err(error) = commit {
-        restore_optional_file(&previous_catalog).map_err(|rollback| {
-            AppError::Internal(format!("{error}；模型目录回滚失败：{rollback}"))
-        })?;
-        return Err(error);
-    }
-    Ok(true)
+        }
+    };
+    restore_optional_file(&previous_catalog)
+        .map_err(|rollback| AppError::Internal(format!("{error}；模型目录回滚失败：{rollback}")))?;
+    Err(error)
 }
 
 /// 从候选模型列表中选择本次配置要使用的模型。Codex 当前模型仍在
@@ -1187,6 +1262,10 @@ fn merged_headers(provider: &ProviderProfile) -> BTreeMap<String, String> {
         crate::network::codex_user_agent().into(),
     );
     headers
+}
+
+pub(crate) fn read_config_document(home: &Path) -> Result<DocumentMut, AppError> {
+    parse_config_document(&read_optional(&home.join("config.toml"))?)
 }
 
 pub(crate) fn parse_config_document(text: &str) -> Result<DocumentMut, AppError> {
@@ -1422,7 +1501,63 @@ mod tests {
     fn background_model_refresh_keeps_config_catalog_and_marker_in_agreement() {
         use crate::storage::{ConditionalWrite, FilePublication, Store, atomic_write_if_unchanged};
 
-        for published in [false, true] {
+        #[derive(PartialEq)]
+        enum Fault {
+            BeforeWrite,
+            DirectorySync,
+            #[cfg(windows)]
+            ConfigLock,
+            #[cfg(windows)]
+            MarkerAndRollback,
+            #[cfg(windows)]
+            ConcurrentComment,
+            #[cfg(windows)]
+            ManualModel,
+            #[cfg(windows)]
+            LockedBackup {
+                manual: bool,
+            },
+            #[cfg(windows)]
+            LockedAfterEdit,
+            #[cfg(windows)]
+            EditedRollback {
+                keep_next: bool,
+                lock_backup: bool,
+            },
+        }
+        for fault in [
+            Fault::BeforeWrite,
+            Fault::DirectorySync,
+            #[cfg(windows)]
+            Fault::ConfigLock,
+            #[cfg(windows)]
+            Fault::MarkerAndRollback,
+            #[cfg(windows)]
+            Fault::ConcurrentComment,
+            #[cfg(windows)]
+            Fault::ManualModel,
+            #[cfg(windows)]
+            Fault::LockedBackup { manual: false },
+            #[cfg(windows)]
+            Fault::LockedBackup { manual: true },
+            #[cfg(windows)]
+            Fault::LockedAfterEdit,
+            #[cfg(windows)]
+            Fault::EditedRollback {
+                keep_next: true,
+                lock_backup: false,
+            },
+            #[cfg(windows)]
+            Fault::EditedRollback {
+                keep_next: true,
+                lock_backup: true,
+            },
+            #[cfg(windows)]
+            Fault::EditedRollback {
+                keep_next: false,
+                lock_backup: false,
+            },
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().join("codex-home");
             prepare_home(&home);
@@ -1445,6 +1580,17 @@ mod tests {
                 .unwrap();
             let old_config = fs::read(&config).unwrap();
             let old_catalog = fs::read(&catalog).unwrap();
+            #[cfg(windows)]
+            let locks = std::cell::RefCell::new(Vec::new());
+            #[cfg(windows)]
+            let retained = std::cell::OnceCell::new();
+            #[cfg(windows)]
+            let marker_blocked = matches!(
+                fault,
+                Fault::MarkerAndRollback | Fault::EditedRollback { .. }
+            );
+            #[cfg(not(windows))]
+            let marker_blocked = false;
             provider.available_models = vec!["replacement".into()];
             let result = refresh_background_model_files_with(
                 &store,
@@ -1453,8 +1599,98 @@ mod tests {
                 &provider.base_url,
                 true,
                 |path, expected, bytes| {
-                    if !published {
+                    if fault == Fault::BeforeWrite {
                         anyhow::bail!("injected failure before publication");
+                    }
+                    #[cfg(windows)]
+                    if marker_blocked && expected == old_config.as_slice() {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                        let outcome = atomic_write_if_unchanged(path, expected, bytes)?;
+                        assert!(outcome.written());
+                        let mut blocked = vec![root.join("app.json")];
+                        if fault == Fault::MarkerAndRollback {
+                            blocked.push(config.clone());
+                        }
+                        for p in blocked {
+                            locks.borrow_mut().push(
+                                fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(FILE_SHARE_READ.0)
+                                    .open(p)?,
+                            );
+                        }
+                        return Ok(outcome);
+                    }
+                    #[cfg(windows)]
+                    if matches!(
+                        fault,
+                        Fault::ConfigLock
+                            | Fault::ConcurrentComment
+                            | Fault::ManualModel
+                            | Fault::LockedBackup { .. }
+                            | Fault::LockedAfterEdit
+                            | Fault::EditedRollback { .. }
+                    ) {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        let outcome = crate::storage::write_with_config_hook(
+                            path,
+                            expected,
+                            bytes,
+                            |target, backup| {
+                                if fault == Fault::ConfigLock {
+                                    locks.borrow_mut().push(
+                                        fs::OpenOptions::new()
+                                            .read(true)
+                                            .share_mode(0)
+                                            .open(target)?,
+                                    );
+                                } else {
+                                    let mut text = match fault {
+                                        Fault::EditedRollback {
+                                            keep_next: true, ..
+                                        } => String::from_utf8(expected.to_vec()).unwrap(),
+                                        _ => fs::read_to_string(target)?,
+                                    };
+                                    if matches!(
+                                        fault,
+                                        Fault::ManualModel | Fault::LockedBackup { manual: true }
+                                    ) {
+                                        text = text.replace("replacement", "manual");
+                                    }
+                                    fs::write(target, format!("{text}\n# external edit\n"))?;
+                                    if matches!(
+                                        fault,
+                                        Fault::LockedBackup { .. }
+                                            | Fault::LockedAfterEdit
+                                            | Fault::EditedRollback {
+                                                lock_backup: true,
+                                                ..
+                                            }
+                                    ) {
+                                        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                                        locks.borrow_mut().push(
+                                            fs::OpenOptions::new()
+                                                .read(true)
+                                                .share_mode(FILE_SHARE_READ.0)
+                                                .open(backup)?,
+                                        );
+                                        retained.set(backup.to_owned()).unwrap();
+                                    }
+                                }
+                                Ok(())
+                            },
+                        );
+                        if fault == Fault::LockedAfterEdit {
+                            locks
+                                .borrow_mut()
+                                .push(fs::OpenOptions::new().read(true).share_mode(0).open(path)?);
+                        }
+                        return outcome;
+                    }
+                    #[cfg(windows)]
+                    if marker_blocked {
+                        return atomic_write_if_unchanged(path, expected, bytes);
                     }
                     assert!(atomic_write_if_unchanged(path, expected, bytes)?.written());
                     Ok(ConditionalWrite::Written {
@@ -1465,13 +1701,84 @@ mod tests {
                     })
                 },
             );
+            #[cfg(windows)]
+            drop(locks);
             drop(store);
             let store = Store::open(root).unwrap();
-            if published {
-                assert!(result.unwrap());
+            #[cfg(windows)]
+            if let Fault::EditedRollback { keep_next, .. } = fault {
+                let text = fs::read_to_string(&config).unwrap();
+                assert!(text.contains("# external edit"));
+                if !keep_next {
+                    assert!(result.is_err());
+                    assert!(text.contains("api-model"));
+                    assert_eq!(fs::read(catalog).unwrap(), old_catalog);
+                    continue;
+                }
+            }
+            #[cfg(windows)]
+            if let Some(backup) = retained.get() {
+                if !marker_blocked {
+                    assert_eq!(fs::read(backup).unwrap(), old_config);
+                }
+                let error = match (&result, &fault) {
+                    (Err(error), Fault::LockedBackup { manual: true }) => error,
+                    (Ok(BackgroundModelRefresh::Unconfirmed(error)), _) => error,
+                    _ => panic!("incorrect rollback decision for edited config and locked backup"),
+                };
+                assert!(error.to_string().contains(&backup.display().to_string()));
+            }
+            #[cfg(windows)]
+            if matches!(
+                fault,
+                Fault::ManualModel | Fault::LockedBackup { manual: true }
+            ) {
+                if fault == Fault::ManualModel {
+                    assert!(matches!(result, Err(AppError::StaleOperation)));
+                }
                 assert_eq!(
                     store.last_managed_model().unwrap().as_deref(),
-                    Some("replacement")
+                    Some("api-model")
+                );
+                let text = fs::read_to_string(config).unwrap();
+                assert!(text.contains("manual") && text.contains("# external edit"));
+                assert_eq!(fs::read(catalog).unwrap(), old_catalog);
+                continue;
+            }
+            if fault != Fault::BeforeWrite {
+                match result.unwrap() {
+                    BackgroundModelRefresh::Updated => assert!(fault == Fault::DirectorySync),
+                    #[cfg(windows)]
+                    BackgroundModelRefresh::Unconfirmed(error) => {
+                        if marker_blocked {
+                            assert!(error.to_string().contains("回滚未完成"));
+                        } else if matches!(
+                            fault,
+                            Fault::ConcurrentComment
+                                | Fault::LockedAfterEdit
+                                | Fault::LockedBackup { manual: false }
+                        ) {
+                            assert!(
+                                fs::read_to_string(&config)
+                                    .unwrap()
+                                    .contains("# external edit")
+                            );
+                        } else {
+                            assert!(
+                                fault == Fault::ConfigLock
+                                    && error.to_string().contains("换出文件")
+                            );
+                        }
+                    }
+                    _ => panic!("unexpected refresh outcome"),
+                }
+                assert_eq!(
+                    store.last_managed_model().unwrap().as_deref(),
+                    Some(if marker_blocked {
+                        "api-model"
+                    } else {
+                        "replacement"
+                    })
                 );
                 let config: DocumentMut = fs::read_to_string(config).unwrap().parse().unwrap();
                 assert_eq!(config["model"].as_str(), Some("replacement"));
@@ -1604,7 +1911,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(refresh_background_model_files(&store, home, &p, &p.base_url, true).unwrap());
+        assert!(matches!(
+            refresh_background_model_files(&store, home, &p, &p.base_url, true).unwrap(),
+            BackgroundModelRefresh::Updated
+        ));
         check();
     }
 

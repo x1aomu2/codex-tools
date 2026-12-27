@@ -298,16 +298,14 @@ pub(crate) async fn status(store: &Store) -> Result<ModelUnlockStatus, AppError>
     let models = model_catalog(store)?;
     let page = find_codex_debug_page_on(&debug_probe_ports(store)).await;
     let debug_port = page.as_ref().map(|(port, _)| *port);
-    let injected = match page {
-        Some((_, ws_url)) => evaluate(&ws_url, "window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true")
-            .await
-            .map(|value| value.as_bool().unwrap_or(false))
-            .unwrap_or(false),
-        None => false,
+    let diagnostics = match page {
+        Some((_, ws_url)) => evaluate(&ws_url, UNLOCK_STATUS).await?,
+        None => Value::Null,
     };
+    let injected = diagnostics["injected"].as_bool().unwrap_or(false);
     let configured = store.codex_app_setting()?;
     let app_found = platform::codex_app_found(configured.as_deref());
-    let app_running = platform::codex_app_running(configured.as_deref());
+    let app_running = platform::codex_app_running(configured.as_deref())?;
     let catalog_warning = match active_kind {
         ActiveKind::None => {
             Some("尚未启用任何 API 服务，请先在“账号与服务”添加并启用一个服务。".into())
@@ -331,6 +329,13 @@ pub(crate) async fn status(store: &Store) -> Result<ModelUnlockStatus, AppError>
         )
     } else if debug_port.is_none() {
         Some("Codex 未运行。从概览页点击“打开 Codex（自动解锁）”即可启动并解锁模型列表。".into())
+    } else if injected {
+        let state = diagnostics["state"].as_str();
+        if state == Some("active") && diagnostics["models"] != json!(models) {
+            Some("当前模型目录已变更，请重新解锁。".into())
+        } else {
+            unlock_warning(state).map(str::to_owned)
+        }
     } else {
         None
     };
@@ -436,7 +441,7 @@ pub(crate) async fn launch_with_debug(
     }
     // 单实例桌面应用通常会忽略第二次启动传入的调试参数；不关闭或重启
     // 用户现有的实例，直接要求用户手动退出后再启动。
-    if platform::codex_app_running(configured.as_deref()) {
+    if platform::codex_app_running(configured.as_deref())? {
         return Err(AppError::InvalidConfig(
             "Codex 已在运行但没有开启调试端口。请先完全退出 Codex（任务管理器中结束进程），再从概览页点击「打开 Codex（自动解锁）」。".into(),
         ));
@@ -455,7 +460,7 @@ pub(crate) async fn launch_with_debug(
             break page;
         }
         if Instant::now() >= deadline {
-            let hint = if platform::codex_app_running(configured.as_deref()) {
+            let hint = if platform::codex_app_running(configured.as_deref())? {
                 "Codex 似乎已启动但未开启调试端口。请确认 Codex 是通过本工具启动的（而非手动双击），或手动退出后重试。"
             } else {
                 "Codex 未能正常启动。请检查 Codex 路径是否正确（设置页 → Codex 应用），或手动启动 Codex 后再试。"
@@ -493,7 +498,32 @@ fn ensure_active_official_account_usable(
     crate::official_quota::ensure_account_usable(&account)
 }
 
-/// 连接 Codex 的调试端口，先写入模型目录，再执行解锁脚本并校验结果。
+const UNLOCK_STATUS: &str = r#"(() => {
+  const runtime = window.__CODEX_TOOLS_MODEL_UNLOCK_RUNTIME__;
+  const injected = window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true && !runtime?.disposed;
+  const state = !injected ? null : runtime?.version === 6 ? runtime.status()?.state : "restart_required";
+  return { injected, state, models: state === "active" ? window.__CODEX_TOOLS_MODEL_CATALOG__?.models : undefined };
+})()"#;
+
+fn unlock_warning(state: Option<&str>) -> Option<&'static str> {
+    match state {
+        Some("active") => None,
+        Some("restart_required") => {
+            Some("检测到旧版模型脚本。请完全退出 Codex，再从概览页重新启动。")
+        }
+        Some("no_models") => Some("没有可解锁的模型，请先添加 API 服务。"),
+        Some("waiting_for_client") => {
+            Some("Codex 加载完成后，如果模型仍未出现，请点击“解锁模型”重试。")
+        }
+        Some("waiting_for_selector") => {
+            Some("请打开 Codex 的模型选择器。若模型仍未出现，请点击“解锁模型”重试。")
+        }
+        Some("waiting_for_result") => Some("模型列表尚未就绪，请稍后刷新状态。"),
+        _ => Some("无法确认模型列表是否生效，请重新解锁。"),
+    }
+}
+
+/// 在同一次执行中校验脚本版本、更新目录并检查当前选择器结果。
 async fn inject(
     port: u16,
     ws_url: &str,
@@ -501,23 +531,23 @@ async fn inject(
 ) -> Result<ModelUnlockResult, AppError> {
     let catalog_json = serde_json::to_string(&json!({ "models": catalog }))
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    let set_catalog = format!("window.__CODEX_TOOLS_MODEL_CATALOG__ = {catalog_json}; true");
-    evaluate(ws_url, &set_catalog).await?;
-    let result = evaluate(ws_url, UNLOCK_SCRIPT).await?;
-    let status = result
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("failed");
-    let injected = evaluate(ws_url, "window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true")
-        .await?
-        .as_bool()
-        .unwrap_or(false);
-    let message = match status {
-        "already" => "模型列表已解锁（重复注入，目录已刷新）。".to_string(),
-        "ok" => "模型列表已解锁。".to_string(),
-        "no_models" => "没有可解锁的模型，请先添加 API 服务。".to_string(),
-        _ => "注入完成，但状态未知，请刷新查看。".to_string(),
-    };
+    let script = UNLOCK_SCRIPT.replacen(
+        "/* install catalog */",
+        &format!("window.__CODEX_TOOLS_MODEL_CATALOG__ = {catalog_json};"),
+        1,
+    );
+    let result = evaluate(ws_url, &script).await?;
+    let state = result.pointer("/diagnostics/state").and_then(Value::as_str);
+    let injected = matches!(
+        result["status"].as_str(),
+        Some("ok" | "pending" | "no_models")
+    );
+    let message = unlock_warning(state)
+        .unwrap_or("模型列表已解锁。")
+        .to_owned();
+    if !injected {
+        return Err(AppError::InvalidConfig(message));
+    }
     Ok(ModelUnlockResult {
         port,
         injected,
@@ -534,6 +564,16 @@ async fn inject(
 /// - 修补 Statsig 模型白名单动态配置（`107580212`）的 `available_models`；
 /// - 幂等：重复注入只刷新目录，不重复包裹补丁。
 const UNLOCK_SCRIPT: &str = r#"(function () {
+  var runtimeKey = "__CODEX_TOOLS_MODEL_UNLOCK_RUNTIME__";
+  var runtime = window[runtimeKey];
+  // Marker-only installations have no safe disposer. Older disposers may
+  // also overwrite hooks installed later by other clients.
+  if ((runtime || window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true)
+      && !runtime?.disposed && runtime?.version !== 6) {
+    return { status: "restart_required", diagnostics: { state: "restart_required" } };
+  }
+  if (runtime && runtime.disposed) runtime = null;
+  /* install catalog */
   function currentModels() {
     var catalog = window.__CODEX_TOOLS_MODEL_CATALOG__ || { models: [] };
     var entries = Array.isArray(catalog.models) ? catalog.models : [];
@@ -585,11 +625,11 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
     var models = currentModels();
     if (!models.names.length) return false;
     var changed = false;
-    var seen = {};
+    var seen = new Set();
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
       if (!item || typeof item !== "object") continue;
-      if (typeof item.model === "string" && item.model) seen[item.model] = true;
+      if (typeof item.model === "string" && item.model) seen.add(item.model);
       if (models.names.indexOf(item.model) !== -1) {
         var next = Object.assign({}, item);
         var itemChanged = false;
@@ -617,7 +657,7 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
       }
     }
     for (var j = 0; j < models.names.length; j++) {
-      if (!seen[models.names[j]]) { list.push(descriptor(models.names[j], models.entries, includeSpeedTiers)); changed = true; }
+      if (!seen.has(models.names[j])) { list.push(descriptor(models.names[j], models.entries, includeSpeedTiers)); changed = true; }
     }
     return changed;
   }
@@ -709,22 +749,19 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
     } catch (e) {}
   }
   // ---- 只修补本机 API 模型查询的最终选择结果；不改官方功能开关或用户偏好 ----
-  var runtimeKey = "__CODEX_TOOLS_MODEL_UNLOCK_RUNTIME__";
-  var runtime = window[runtimeKey];
-  if (runtime && (runtime.version !== 4 || runtime.disposed)) {
-    if (typeof runtime.dispose === "function") runtime.dispose();
-    runtime = null;
-  }
   if (!runtime) {
     runtime = {
-      version: 4, clients: new Map(), observers: new Map(),
-      selectors: new WeakMap(), signature: null, disposed: false
+      version: 6, clients: new Map(), observers: new Map(),
+      selectors: new WeakMap(), originals: new WeakMap(), signature: null, disposed: false
     };
     window[runtimeKey] = runtime;
     runtime.dispose = function () {
+      if (runtime.disposed) return;
       runtime.disposed = true;
-      window.clearInterval(window.__CODEX_TOOLS_MODEL_TIMER__);
-      runtime.clients.forEach(function (unsubscribe) { if (unsubscribe) unsubscribe(); });
+      window.clearInterval(runtime.timer);
+      runtime.clients.forEach(function (unsubscribe) {
+        try { if (typeof unsubscribe === "function") unsubscribe(); } catch (e) {}
+      });
       runtime.observers.forEach(function (_, observer) { restoreObserver(observer); });
       runtime.clients.clear();
       runtime.observers.clear();
@@ -786,8 +823,13 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
     }
     return Array.from(clients);
   }
-  function patchSelectedModels(base) {
-    if (!base || !Array.isArray(base.models) || !currentModels().names.length) return base;
+  function hasModelList(data) {
+    return data && Array.isArray(data.models) && data.models.every(function (model) {
+      return model && typeof model === "object" && !Array.isArray(model);
+    });
+  }
+  function patchSelectedModels(base, verifying) {
+    if (!hasModelList(base) || !currentModels().names.length) return base;
     var list = base.models.slice();
     var changed = patchArray(list, true);
     var next = Object.assign({}, base, { models: list });
@@ -801,18 +843,25 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
     }
     if (base.defaultModel) {
       var defaultModel = list.find(function (model) { return model.model === base.defaultModel.model; });
-      if (defaultModel && defaultModel !== base.defaultModel) { next.defaultModel = defaultModel; changed = true; }
+      // A cache may return a separate copy of the same default model.
+      if (defaultModel && defaultModel !== base.defaultModel &&
+          (!verifying || JSON.stringify(defaultModel) !== JSON.stringify(base.defaultModel))) {
+        next.defaultModel = defaultModel;
+        changed = true;
+      }
     }
     return changed ? next : base;
   }
   function wrapModelSelect(originalSelect) {
-    originalSelect = originalSelect.__CODEX_TOOLS_ORIGINAL_SELECT__ || originalSelect;
+    originalSelect = runtime.originals.get(originalSelect) || originalSelect;
     if (runtime.selectors.has(originalSelect)) return runtime.selectors.get(originalSelect);
     var wrapped = function () {
-      return patchSelectedModels(originalSelect.apply(this, arguments));
+      var result = originalSelect.apply(this, arguments);
+      if (runtime.disposed) return result;
+      // A new desktop result shape must not break its own selector.
+      try { return patchSelectedModels(result); } catch (e) { return result; }
     };
-    wrapped.__CODEX_TOOLS_SELECT_PATCHED__ = 4;
-    wrapped.__CODEX_TOOLS_ORIGINAL_SELECT__ = originalSelect;
+    runtime.originals.set(wrapped, originalSelect);
     runtime.selectors.set(originalSelect, wrapped);
     return wrapped;
   }
@@ -820,60 +869,91 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
     if (!options || typeof options.select !== "function") return options;
     var select = isProviderModelQuery(options.queryKey)
       ? wrapModelSelect(options.select)
-      : options.select.__CODEX_TOOLS_ORIGINAL_SELECT__ || options.select;
+      : runtime.originals.get(options.select) || options.select;
     return select === options.select ? options : Object.assign({}, options, { select: select });
   }
   function restoreObserver(observer) {
     var saved = runtime.observers.get(observer);
-    if (!saved) return;
-    runtime.observers.delete(observer);
-    observer.setOptions = saved.setOptions;
-    if (saved.getOptimisticResult) observer.getOptimisticResult = saved.getOptimisticResult;
-    var options = observer.options;
-    if (options && options.select && options.select.__CODEX_TOOLS_ORIGINAL_SELECT__) {
-      options = Object.assign({}, options, { select: options.select.__CODEX_TOOLS_ORIGINAL_SELECT__ });
-      if (saved.setOptions) saved.setOptions.call(observer, options);
-      else observer.options = options;
+    if (!saved || saved.restoring) return;
+    saved.restoring = true;
+    // Never roll back a method or selector installed by somebody else.
+    for (var hook of saved.hooks) {
+      try {
+        if (observer[hook.key] !== hook.wrapped) continue;
+        if (hook.own) observer[hook.key] = hook.original;
+        else delete observer[hook.key];
+      } catch (e) {}
     }
+    try {
+      var options = observer.options;
+      var select = options && runtime.originals.get(options.select);
+      if (select) {
+        options = Object.assign({}, options, { select: select });
+        var setter = saved.hooks.find(function (hook) { return hook.key === "setOptions"; });
+        if (setter) setter.original.call(observer, options);
+        else {
+          observer.options = options;
+          if (typeof observer.updateResult === "function") observer.updateResult();
+        }
+      }
+    } catch (e) {}
+    runtime.observers.delete(observer);
   }
   function patchObserver(observer) {
     if (!observer || !observer.options || !isProviderModelQuery(observer.options.queryKey)) return;
-    if (!runtime.observers.has(observer)) {
-      var saved = { setOptions: observer.setOptions, getOptimisticResult: observer.getOptimisticResult };
+    var saved = runtime.observers.get(observer);
+    if (saved && (saved.restoring || saved.updating)) return;
+    if (!saved) {
+      saved = { hooks: [] };
       runtime.observers.set(observer, saved);
-      if (saved.setOptions) observer.setOptions = function (options) {
-        var args = Array.prototype.slice.call(arguments);
-        args[0] = modelOptions(options);
-        return saved.setOptions.apply(this, args);
-      };
-      if (saved.getOptimisticResult) observer.getOptimisticResult = function (options) {
-        var args = Array.prototype.slice.call(arguments);
-        args[0] = modelOptions(options);
-        return saved.getOptimisticResult.apply(this, args);
-      };
+      for (let key of ["setOptions", "getOptimisticResult"]) {
+        let original = observer[key];
+        if (typeof original !== "function") continue;
+        let wrapped = function (options) {
+          if (runtime.disposed || saved.restoring || runtime.observers.get(observer) !== saved) {
+            return original.apply(this, arguments);
+          }
+          var args = Array.prototype.slice.call(arguments);
+          args[0] = modelOptions(options);
+          return original.apply(this, args);
+        };
+        saved.hooks.push({ key, original, wrapped, own: Object.prototype.hasOwnProperty.call(observer, key) });
+        observer[key] = wrapped;
+      }
     }
     var options = modelOptions(observer.options);
     if (options === observer.options) return;
-    if (typeof observer.setOptions === "function") observer.setOptions(options);
-    else {
-      observer.options = options;
-      if (typeof observer.updateResult === "function") observer.updateResult();
+    saved.updating = true;
+    try {
+      if (typeof observer.setOptions === "function") observer.setOptions(options);
+      else {
+        observer.options = options;
+        if (typeof observer.updateResult === "function") observer.updateResult();
+      }
+    } finally {
+      saved.updating = false;
     }
   }
   function patchQuery(query) {
     if (!query || !isProviderModelQuery(query.queryKey)) return;
-    (query.observers || []).forEach(patchObserver);
+    if (!Array.isArray(query.observers)) return;
+    query.observers.forEach(function (observer) {
+      try { patchObserver(observer); } catch (e) { restoreObserver(observer); }
+    });
   }
   function attachQueryClient(client) {
     try {
       var cache = client.getQueryCache();
+      if (!cache || typeof cache.getAll !== "function") return;
+      var queries = cache.getAll();
+      if (!Array.isArray(queries)) return;
       if (!runtime.clients.has(client)) {
         runtime.clients.set(client, null);
         if (typeof cache.subscribe === "function") {
           runtime.clients.set(client, cache.subscribe(function (event) {
             if (runtime.disposed || !event) return;
             if (event.type === "observerRemoved" && event.observer
-                && typeof event.observer.hasListeners === "function" && !event.observer.hasListeners()) {
+                && (typeof event.observer.hasListeners !== "function" || !event.observer.hasListeners())) {
               restoreObserver(event.observer);
             } else if (event.type === "observerAdded" || event.type === "observerOptionsUpdated") {
               patchQuery(event.query);
@@ -881,18 +961,39 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
           }));
         }
       }
-      cache.getAll().forEach(patchQuery);
+      queries.forEach(patchQuery);
     } catch (e) {}
   }
+  function hasModelSelector(observer) {
+    var options = observer.options;
+    if (!options || !isProviderModelQuery(options.queryKey)) return false;
+    var original = runtime.originals.get(options.select);
+    return !!original && runtime.selectors.get(original) === options.select;
+  }
   runtime.status = function () {
-    var count = 0;
+    var count = 0, verified = 0, hasModels = currentModels().names.length > 0;
     runtime.observers.forEach(function (_, observer) {
-      if (isProviderModelQuery(observer.options && observer.options.queryKey)) count++;
+      try {
+        if (!hasModelSelector(observer)) return;
+        count++;
+        // Verify the current result without invoking select or writing into the cache.
+        if (!hasModels || typeof observer.getCurrentResult !== "function") return;
+        var result = observer.getCurrentResult();
+        if (!result || result.isError || result.isPending || result.isLoading || result.isPlaceholderData ||
+            result.isSuccess === false || (result.status && result.status !== "success")) return;
+        var data = result.data;
+        if (hasModelList(data) && patchSelectedModels(data, true) === data) verified++;
+      } catch (e) {}
     });
-    return { queryClients: runtime.clients.size, patchedObservers: count };
+    var state = runtime.disposed ? "disposed" : !hasModels ? "no_models"
+      : !runtime.clients.size ? "waiting_for_client" : !count ? "waiting_for_selector"
+      : !verified ? "waiting_for_result" : "active";
+    return { state, queryClients: runtime.clients.size, patchedObservers: count, verifiedObservers: verified };
   };
   // ---- 安装 ----
-  installStatsigRootSetter();
+  // A later integration may own the accessor now. Preserve it on reinjection.
+  var rootDescriptor = Object.getOwnPropertyDescriptor(window, "__STATSIG__");
+  if (!rootDescriptor || "value" in rootDescriptor) installStatsigRootSetter();
   patchStatsigRoot(window.__STATSIG__ || globalThis.__STATSIG__);
   // Only known catalog URLs may change a JSON response. A running older installation
   // did not expose its original json method, so read the untouched body in that case.
@@ -918,18 +1019,34 @@ const UNLOCK_SCRIPT: &str = r#"(function () {
   }
   // 周期重试：等 Statsig SDK 初始化、React Query 就绪
   if (window.__CODEX_TOOLS_MODEL_TIMER__) window.clearInterval(window.__CODEX_TOOLS_MODEL_TIMER__);
-  findQueryClientsFromFiber().forEach(attachQueryClient);
+  function refreshClients(forceDiscovery) {
+    runtime.clients.forEach(function (_, client) { attachQueryClient(client); });
+    // A settings-only cache may appear before the local model selector.
+    // Stop walking Fiber as soon as a usable selector is attached.
+    if (!forceDiscovery) {
+      for (var observer of runtime.observers.keys()) {
+        try { if (hasModelSelector(observer)) return; } catch (e) {}
+      }
+    }
+    try {
+      findQueryClientsFromFiber().forEach(function (client) {
+        if (!runtime.clients.has(client)) attachQueryClient(client);
+      });
+    } catch (e) {}
+  }
+  refreshClients(true);
   var startedAt = Date.now();
   var timer = window.setInterval(function () {
+    if (runtime.disposed || Date.now() - startedAt > 6000) return window.clearInterval(timer);
     patchStatsigRoot(window.__STATSIG__ || globalThis.__STATSIG__);
-    if (!runtime.clients.size) findQueryClientsFromFiber().forEach(attachQueryClient);
-    else runtime.clients.forEach(function (_, client) { attachQueryClient(client); });
-    if (Date.now() - startedAt > 6000) window.clearInterval(timer);
+    refreshClients(false);
   }, 100);
-  window.__CODEX_TOOLS_MODEL_TIMER__ = timer;
+  runtime.timer = window.__CODEX_TOOLS_MODEL_TIMER__ = timer;
   var models = currentModels();
   window.__CODEX_TOOLS_MODEL_UNLOCKED__ = true;
-  return { status: models.names.length ? "ok" : "no_models", models: models.names.length, diagnostics: runtime.status() };
+  var diagnostics = runtime.status();
+  var status = !models.names.length ? "no_models" : diagnostics.state === "active" ? "ok" : "pending";
+  return { status, models: models.names.length, diagnostics };
 })()"#;
 
 #[cfg(test)]
@@ -1677,8 +1794,7 @@ mod tests {
                 .await
                 .unwrap();
             drop(probe);
-            // 2) WebSocket 会话：每个 evaluate 使用一条独立连接，
-            //    与真实 CDP 行为一致；逐条回应结果。
+            // 一次注入内完成目录更新与校验。
             let mut received = Vec::new();
             loop {
                 let (ws_stream, _) = listener.accept().await.expect("server: accept ws failed");
@@ -1692,19 +1808,13 @@ mod tests {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     received.push(expression.to_string());
-                    let reply = if expression == "window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true"
-                        || expression.starts_with("window.__CODEX_TOOLS_MODEL_CATALOG__ =")
-                    {
-                        json!({"id": 1, "result": {"result": {"type": "boolean", "value": true}}})
-                    } else {
-                        json!({
-                            "id": 1,
-                            "result": {"result": {"type": "object", "value": {"status": "ok", "models": 3}}}
-                        })
-                    };
+                    let reply = json!({
+                        "id": 1,
+                        "result": {"result": {"type": "object", "value": {"status": "ok", "models": 3, "diagnostics":{"state":"active"}}}}
+                    });
                     socket.send(Message::Text(reply.to_string())).await.unwrap();
                 }
-                if received.len() >= 3 {
+                if !received.is_empty() {
                     break;
                 }
             }
@@ -1726,14 +1836,26 @@ mod tests {
         assert!(result.message.contains("解锁"));
 
         let received = server.await.unwrap();
-        assert_eq!(received.len(), 3);
+        assert_eq!(received.len(), 1);
         assert!(received[0].contains("__CODEX_TOOLS_MODEL_CATALOG__"));
         assert!(received[0].contains("deepseek-v4-pro"));
-        assert!(received[1].contains("Response.prototype.json"));
-        assert_eq!(
-            received[2],
-            "window.__CODEX_TOOLS_MODEL_UNLOCKED__ === true"
+        assert!(received[0].contains("Response.prototype.json"));
+        assert!(
+            received[0].find("restart_required")
+                < received[0].find("window.__CODEX_TOOLS_MODEL_CATALOG__ =")
         );
+    }
+
+    #[test]
+    fn pending_unlock_points_to_an_action_that_can_resolve_each_state() {
+        let client = unlock_warning(Some("waiting_for_client")).unwrap();
+        assert!(client.contains("解锁模型") && !client.contains("刷新状态"));
+        let selector = unlock_warning(Some("waiting_for_selector")).unwrap();
+        assert!(selector.contains("模型选择器") && selector.contains("解锁模型"));
+        assert!(!selector.contains("刷新状态"));
+        let result = unlock_warning(Some("waiting_for_result")).unwrap();
+        assert!(result.contains("刷新状态") && !result.contains("模型选择器"));
+        assert!(unlock_warning(Some("active")).is_none());
     }
 
     #[tokio::test]

@@ -21,8 +21,94 @@ import {
 } from "@/components/ui/sheet"
 import { regularOutputTokens } from "@/lib/chart"
 import { cacheHitRate, formatInteger, formatPercent } from "@/lib/format"
-import type { SubscriptionUsageRow, UsageGroupBy, UsageRow } from "@/types"
+import type {
+  OutputSpeed,
+  SubscriptionUsageRow,
+  UsageGroupBy,
+  UsageRow,
+} from "@/types"
 import { formatMultiplier, speedLabel, usagePrice } from "./pricing"
+
+function rateLabel({ tokens, durationMs }: OutputSpeed) {
+  const rate = (tokens * 1000) / durationMs
+  return `${rate < 0.1 ? "<0.1" : rate.toFixed(1)} token/s`
+}
+
+function outputTier(tier: string) {
+  return tier === "standard"
+    ? "普通"
+    : tier === "unknown"
+      ? "档位未知"
+      : speedLabel(tier)
+}
+
+export function OutputSpeeds({
+  rows = [],
+  compact = false,
+}: {
+  rows?: OutputSpeed[]
+  compact?: boolean
+}) {
+  const measured = rows.filter(
+    (r) =>
+      Number.isFinite(r.durationMs) &&
+      r.durationMs > 0 &&
+      Number.isFinite(r.tokens) &&
+      r.tokens > 0 &&
+      r.samples > 0
+  )
+  if (compact) {
+    if (!measured.length) return null
+    return (
+      <div
+        aria-label="正文输出速度"
+        className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-xs tabular-nums"
+      >
+        {measured.map((entry) => (
+          <span
+            key={entry.tier}
+            className="wrap-anywhere text-muted-foreground"
+          >
+            {outputTier(entry.tier)}{" "}
+            <span className="font-medium whitespace-nowrap text-foreground">
+              {rateLabel(entry)}
+            </span>
+          </span>
+        ))}
+      </div>
+    )
+  }
+  return (
+    <section
+      className="flex shrink-0 flex-col gap-1.5"
+      aria-label="正文输出速度"
+    >
+      <div className="flex items-baseline justify-between text-xs text-muted-foreground">
+        <span>正文输出速度</span>
+        {!measured.length && <span>暂无有效计时</span>}
+      </div>
+      {measured.map((entry) => (
+        <div
+          key={entry.tier}
+          className="flex items-baseline justify-between gap-2 tabular-nums"
+        >
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className="wrap-anywhere">{outputTier(entry.tier)}</span>
+            <span className="text-xs text-muted-foreground">
+              {formatInteger(entry.samples)} 条
+              {entry.tier !== "unknown" &&
+                entry.confirmed < entry.samples &&
+                (entry.confirmed === 0
+                  ? " · 按设置"
+                  : ` · ${formatInteger(entry.samples - entry.confirmed)} 条按设置`)}
+            </span>
+          </div>
+          <span className="shrink-0 font-medium">{rateLabel(entry)}</span>
+        </div>
+      ))}
+    </section>
+  )
+}
 
 function tierSource(row: SubscriptionUsageRow) {
   const requested = row.requestedTier && speedLabel(row.requestedTier)
@@ -131,7 +217,11 @@ export function UsageDetail({
   return (
     <Sheet open={Boolean(row)} onOpenChange={onOpenChange}>
       <SheetContent
-        className={speeds.length ? "data-[side=right]:w-88" : undefined}
+        className={
+          speeds.length || display.outputSpeeds?.length
+            ? "data-[side=right]:w-88"
+            : undefined
+        }
       >
         <SheetHeader>
           <SheetTitle className="wrap-anywhere">
@@ -143,6 +233,8 @@ export function UsageDetail({
             <span>{formatInteger(display.tokens.totalTokens)} Token</span>
             <span>{usagePrice(display)}</span>
           </div>
+          <Separator />
+          <OutputSpeeds rows={display.outputSpeeds} />
           {speeds.length > 0 && (
             <>
               <Separator />

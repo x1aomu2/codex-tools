@@ -31,6 +31,8 @@ struct Receipt {
     operation: Operation,
     filename: String,
     prepared_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_directory: Option<super::FileIdentity>,
 }
 
 pub(super) struct PendingWrite {
@@ -83,12 +85,21 @@ impl PendingWrite {
     }
 
     fn write_receipt(&self, name: &str) -> anyhow::Result<()> {
+        self.write_receipt_for(name, None)
+    }
+
+    fn write_receipt_for(
+        &self,
+        name: &str,
+        cleanup_directory: Option<super::FileIdentity>,
+    ) -> anyhow::Result<()> {
         write_record(
             &self.directory.join(name),
             &Receipt {
                 operation: self.operation,
                 filename: target_filename(&self.target)?.to_owned(),
                 prepared_bytes: self.prepared_bytes,
+                cleanup_directory,
             },
         )
     }
@@ -114,31 +125,107 @@ impl PendingWrite {
         if let Err(error) = self.write_receipt(RETIRED) {
             tracing::warn!(%error, path = %self.directory.display(), "无法确认文件恢复记录已经结束");
         }
-        self.cleanup_retired();
+        self.cleanup_retired(None);
     }
 
-    fn cleanup_retired(&mut self) {
-        let active = self.directory.join(RECEIPT);
-        match fs::remove_file(&active) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(%error, path = %self.directory.display(), "文件恢复记录尚未清理");
-                return;
+    fn cleanup_retired(&mut self, cleanup_directory: Option<super::FileIdentity>) {
+        if let Err(error) =
+            self.remove_retired_files(cleanup_directory, |path| fs::remove_dir(path))
+        {
+            tracing::warn!(%error, path = %self.directory.display(), "文件恢复记录尚未清理");
+        }
+    }
+
+    fn remove_retired_files(
+        &mut self,
+        cleanup_directory: Option<super::FileIdentity>,
+        mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Any earlier attempt may have removed a prefix of these files.
+        // Keep the completed receipt and its lock until cleanup can resume.
+        let remove = |name| match fs::remove_file(self.directory.join(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+        let identity = directory_identity(&self.directory)?;
+        if let Some(expected) = cleanup_directory {
+            // A deferred receipt only owns its own two names. Even a file
+            // called "prepared" must have arrived after the original cleanup.
+            if expected != identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            for entry in fs::read_dir(&self.directory)? {
+                let name = entry?.file_name();
+                if name != LOCK && name != RETIRED {
+                    return Err(io::ErrorKind::DirectoryNotEmpty.into());
+                }
+            }
+        } else {
+            remove(RECEIPT)?;
+            sync_name(&self.directory.join(RECEIPT))?;
+            if self.operation == Operation::Copy {
+                remove(CONTENT)?;
+                remove(OWNER)?;
             }
         }
-        if let Err(error) = sync_name(&active) {
-            tracing::warn!(%error, path = %self.directory.display(), "清理恢复记录后无法同步目录");
-            return;
-        }
-        if self.operation == Operation::Copy {
-            let _ = fs::remove_file(self.prepared());
-            let _ = fs::remove_file(self.directory.join(OWNER));
-        }
-        let _ = fs::remove_file(self.directory.join(RETIRED));
+        remove(RETIRED)?;
         drop(self.lock.take());
-        let _ = fs::remove_file(self.directory.join(LOCK));
-        let _ = fs::remove_dir(&self.directory);
+        remove(LOCK)?;
+        if self.operation == Operation::RestoreOriginal && self.original().try_exists()? {
+            return Ok(());
+        }
+        // A successful unlink can remain visible to RemoveDirectoryW until
+        // the last handle closes. Only retry removing this *empty* directory.
+        let mut delays = super::CLEANUP_RETRY_MS.iter().copied();
+        let mut result = remove_dir(&self.directory);
+        while matches!(&result, Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty) {
+            let Some(delay) = delays.next() else { break };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if directory_identity(&self.directory)? != identity {
+                return result;
+            }
+            result = remove_dir(&self.directory);
+        }
+        if let Err(error) = &result {
+            if error.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            if let Err(reason) = self.defer_directory_cleanup(&identity, delays) {
+                tracing::warn!(%reason, path = %self.directory.display(), "无法保留恢复目录的清理凭据");
+            }
+        }
+        result
+    }
+
+    fn defer_directory_cleanup(
+        &self,
+        identity: &super::FileIdentity,
+        mut delays: impl Iterator<Item = u64>,
+    ) -> anyhow::Result<()> {
+        // On Windows a deleted record can briefly appear under another name.
+        // Spend only the remaining retry budget observing the directory. Never
+        // infer ownership from the name or retry a denied removal.
+        loop {
+            if directory_identity(&self.directory)? != *identity {
+                return Ok(());
+            }
+            if fs::read_dir(&self.directory)?.next().transpose()?.is_none() {
+                break;
+            }
+            let Some(delay) = delays.next() else {
+                return Ok(());
+            };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        let _lock = lock_record(&self.directory.join(LOCK), true)?;
+        let current = directory_identity(&self.directory)?;
+        anyhow::ensure!(
+            current == *identity
+                && !self.directory.join(RECEIPT).try_exists()?
+                && !self.directory.join(RETIRED).try_exists()?,
+            "恢复目录已变化，已停止清理"
+        );
+        self.write_receipt_for(RETIRED, Some(current))
     }
 
     fn reopen(directory: PathBuf) -> anyhow::Result<Option<Self>> {
@@ -148,14 +235,8 @@ impl PendingWrite {
             return Ok(None);
         }
         let lock = match lock_record(&directory.join(LOCK), false) {
-            Ok(lock) => lock,
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && !retired.try_exists()?
-                    && !marker.try_exists()? =>
-            {
-                return Ok(None);
-            }
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !marker.try_exists()? => None,
             Err(error) => return Err(error.into()),
         };
         let completed = read_record::<Receipt>(&retired)?;
@@ -167,6 +248,10 @@ impl PendingWrite {
         let Some(receipt) = receipt else {
             return Ok(None);
         };
+        anyhow::ensure!(
+            is_completed || receipt.cleanup_directory.is_none(),
+            "清理凭据不能用于恢复写入"
+        );
         let filename = Path::new(&receipt.filename);
         let mut components = filename.components();
         anyhow::ensure!(
@@ -187,6 +272,18 @@ impl PendingWrite {
             "文件恢复记录与目录不匹配：{}",
             directory.display()
         );
+        // Older versions could remove the lock despite a failed finished.json
+        // unlink. Validate that receipt, but never replay or clean an unlocked
+        // directory. Missing locks on active records are still an error.
+        if lock.is_none() {
+            anyhow::ensure!(
+                is_completed && !marker.try_exists()?,
+                "文件恢复记录缺少锁文件：{}",
+                directory.display()
+            );
+            tracing::warn!(path = %directory.display(), "已保留缺少锁文件的旧完成记录");
+            return Ok(None);
+        }
         let target = directory
             .parent()
             .ok_or_else(|| anyhow::anyhow!("文件恢复目录缺少上级目录"))?
@@ -196,10 +293,10 @@ impl PendingWrite {
             target,
             operation: receipt.operation,
             prepared_bytes: receipt.prepared_bytes,
-            lock: Some(lock),
+            lock,
         };
         if is_completed {
-            pending.cleanup_retired();
+            pending.cleanup_retired(receipt.cleanup_directory);
             return Ok(None);
         }
         Ok(Some(pending))
@@ -276,6 +373,224 @@ impl PendingWrite {
         self.finish();
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_directory_removal_can_resume_cleanup_without_replaying_the_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("live");
+    fs::write(&source, b"completed copy").unwrap();
+    let unknown = create_private_sibling(&target).unwrap();
+    let mut pending = PendingWrite::copy(&source, &target).unwrap();
+    let directory = pending.directory.clone();
+    pending.write_receipt(RETIRED).unwrap();
+    let error = pending
+        .remove_retired_files(None, |dir| {
+            assert_eq!(dir, directory);
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    drop(pending);
+    assert!(!directory.join(RECEIPT).exists());
+    fs::write(&target, b"external").unwrap();
+    for _ in 0..2 {
+        recover(
+            temp.path(),
+            || panic!("a completed operation must not request a write"),
+            |_, _| panic!("never republish a completed write"),
+        )
+        .unwrap();
+        assert!(
+            !directory.exists(),
+            "cleanup was lost after the last unlink"
+        );
+        assert!(unknown.is_dir());
+        assert_eq!(fs::read(&target).unwrap(), b"external");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_cleanup_waits_for_an_observed_name_to_disappear() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pending = PendingWrite::new(&temp.path().join("live"), Operation::Copy).unwrap();
+    let identity = directory_identity(&pending.directory).unwrap();
+    drop(pending.lock.take());
+    let transient = pending.directory.join("PENDING.JSON.tmp");
+    fs::rename(pending.directory.join(LOCK), &transient).unwrap();
+    let moved = temp.path().join("external");
+    // The name is real at the first scan. Only its owner moves it away.
+    let delays = std::iter::once_with(|| {
+        assert!(transient.is_file());
+        assert!(!pending.directory.join(RETIRED).exists());
+        fs::rename(&transient, &moved).unwrap();
+        0
+    })
+    .chain(super::CLEANUP_RETRY_MS.iter().copied());
+    pending.defer_directory_cleanup(&identity, delays).unwrap();
+    assert!(moved.is_file());
+    assert!(pending.directory.join(RETIRED).is_file());
+    recover(
+        temp.path(),
+        || panic!("no replay"),
+        |_, _| panic!("no publish"),
+    )
+    .unwrap();
+    assert!(!pending.directory.exists());
+    assert!(moved.is_file());
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_directory_cleanup_never_removes_later_files() {
+    for name in [RECEIPT, CONTENT, OWNER, ORIGINAL] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"old").unwrap();
+        let mut pending = PendingWrite::copy(&source, &temp.path().join("live")).unwrap();
+        pending.write_receipt(RETIRED).unwrap();
+        let directory = pending.directory.clone();
+        pending
+            .remove_retired_files(None, |_| Err(io::ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        drop(pending);
+        assert!(directory.join(RETIRED).is_file());
+        let external = directory.join(name);
+        fs::write(&external, b"external").unwrap();
+        recover(
+            temp.path(),
+            || panic!("no replay"),
+            |_, _| panic!("no publish"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&external).unwrap(), b"external");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_directory_removal_does_not_reclaim_a_reused_name() {
+    for (replace_directory, failure) in [
+        (true, io::ErrorKind::PermissionDenied),
+        (true, io::ErrorKind::DirectoryNotEmpty),
+        (false, io::ErrorKind::PermissionDenied),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"data").unwrap();
+        let mut pending = PendingWrite::copy(&source, &temp.path().join("live")).unwrap();
+        pending.write_receipt(RETIRED).unwrap();
+        let directory = pending.directory.clone();
+        pending
+            .remove_retired_files(None, |dir| {
+                assert!(
+                    !temp.path().join("moved").exists(),
+                    "retried on a new directory"
+                );
+                if replace_directory {
+                    fs::rename(dir, temp.path().join("moved")).unwrap();
+                    fs::create_dir(dir).unwrap();
+                } else {
+                    fs::write(dir.join(CONTENT), b"foreign").unwrap();
+                }
+                Err(failure.into())
+            })
+            .unwrap_err();
+        drop(pending);
+        recover(
+            temp.path(),
+            || panic!("no replay"),
+            |_, _| panic!("no publish"),
+        )
+        .unwrap();
+        assert!(directory.is_dir());
+        assert!(!directory.join(RETIRED).exists());
+        assert!(!directory.join(LOCK).exists());
+        if !replace_directory {
+            assert_eq!(fs::read(directory.join(CONTENT)).unwrap(), b"foreign");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_directory_cleanup_is_bound_to_the_original_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::write(&source, b"data").unwrap();
+    let mut pending = PendingWrite::copy(&source, &temp.path().join("live")).unwrap();
+    pending.write_receipt(RETIRED).unwrap();
+    let directory = pending.directory.clone();
+    pending
+        .remove_retired_files(None, |_| Err(io::ErrorKind::PermissionDenied.into()))
+        .unwrap_err();
+    drop(pending);
+    let moved = temp.path().join("moved");
+    fs::rename(&directory, &moved).unwrap();
+    fs::create_dir(&directory).unwrap();
+    for name in [RETIRED, LOCK] {
+        fs::copy(moved.join(name), directory.join(name)).unwrap();
+    }
+    recover(
+        temp.path(),
+        || panic!("no replay"),
+        |_, _| panic!("no publish"),
+    )
+    .unwrap();
+    assert!(directory.join(RETIRED).is_file());
+    assert!(directory.join(LOCK).is_file());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn copy_cleanup_retries_directory_not_empty_but_not_access_denied() {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY};
+
+    for code in [ERROR_DIR_NOT_EMPTY, ERROR_ACCESS_DENIED] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"history").unwrap();
+        let mut pending = PendingWrite::copy(&source, &temp.path().join("live")).unwrap();
+        pending.write_receipt(RETIRED).unwrap();
+        let mut attempts = 0;
+        let result = pending.remove_retired_files(None, |directory| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::Error::from_raw_os_error(code.0 as i32));
+            }
+            fs::remove_dir(directory)
+        });
+        if code == ERROR_DIR_NOT_EMPTY {
+            result.unwrap();
+            // The real removal can itself encounter a delayed Windows unlink.
+            assert!((2..=1 + super::CLEANUP_RETRY_MS.len()).contains(&attempts));
+            assert!(!pending.directory.exists());
+        } else {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code.0 as i32));
+            assert_eq!(attempts, 1);
+        }
+    }
+}
+
+fn directory_identity(path: &Path) -> io::Result<super::FileIdentity> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+    }
+    let directory = options.open(path)?;
+    if !directory.metadata()?.is_dir() || !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file_identity(&directory)
 }
 
 fn lock_record(path: &Path, create: bool) -> io::Result<fs::File> {
@@ -399,7 +714,9 @@ pub(super) fn recover(
     for walk in codex_rollout_walks(home) {
         let mut entries = walk.into_iter();
         while let Some(entry) = entries.next() {
-            let Ok(entry) = entry else { continue };
+            let Some(entry) = crate::storage::optional_rollout_entry(entry)? else {
+                continue;
+            };
             if entry.file_type().is_dir() && is_recovery_dir(entry.path()) {
                 entries.skip_current_dir();
                 directories.insert(entry.path().canonicalize()?);

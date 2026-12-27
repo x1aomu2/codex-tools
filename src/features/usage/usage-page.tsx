@@ -97,8 +97,9 @@ import {
   pricingSourceLabel,
   pricingSummary,
   usagePrice,
+  usagePriceCoverage,
 } from "./pricing"
-import { UsageDetail } from "./usage-detail-sheet"
+import { OutputSpeeds, UsageDetail } from "./usage-detail-sheet"
 
 let automaticOfficialPricingSync: Promise<OfficialPricingCatalog> | undefined
 
@@ -451,11 +452,7 @@ export function UsagePage({
       </div>
     )
 
-  const incompletePrice =
-    overview.totals.unpricedTokens > 0 || overview.totals.partialTokens > 0
-  const missingPrice =
-    incompletePrice &&
-    overview.rows.every((row) => row.estimatedCostMicrousd == null)
+  const priceCoverage = usagePriceCoverage(overview)
 
   return (
     <div className="flex min-h-full flex-col gap-3 px-3 pt-1 pb-3">
@@ -585,14 +582,14 @@ export function UsagePage({
             />
             <Metric
               label={
-                incompletePrice && !missingPrice
+                priceCoverage === "partial"
                   ? "已计价部分"
                   : hasSubscriptions
                     ? "API 参考费用"
                     : "估算费用"
               }
               value={
-                missingPrice
+                priceCoverage === "missing"
                   ? "未定价"
                   : formatUsd(overview.totals.estimatedCostMicrousd)
               }
@@ -645,9 +642,12 @@ export function UsagePage({
                             {groupBy === "model" ? row.model : row.sourceName}
                           </span>
                         </ItemTitle>
-                        <ItemDescription>
-                          {formatInteger(row.requests)} 次请求
-                        </ItemDescription>
+                        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                          <ItemDescription>
+                            {formatInteger(row.requests)} 次请求
+                          </ItemDescription>
+                          <OutputSpeeds rows={row.outputSpeeds} compact />
+                        </div>
                       </ItemContent>
                       <ItemActions className="text-right">
                         <div>

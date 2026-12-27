@@ -1,6 +1,7 @@
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroU64;
 
 #[cfg(test)]
 const MAX_RECORD_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -30,6 +31,7 @@ pub(crate) struct ParsedUsageEvent {
     pub model_provider: Option<String>,
     pub requested_tier: Option<String>,
     pub actual_tier: Option<String>,
+    pub reply: Option<ReplyTiming>,
     pub plan_type: Option<String>,
     pub free_review: bool,
     /// A cumulative delta can span multiple calls. Its start must still belong
@@ -39,16 +41,44 @@ pub(crate) struct ParsedUsageEvent {
     pub quality: UsageQuality,
 }
 
+// A response may include reasoning, tool calls and long waits. Only the
+// completed assistant message has a token count for its own streaming span.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ReplyTiming {
+    pub tokens: NonZeroU64,
+    pub started_ms: i64,
+    completed_ms: i64,
+}
+
+impl ReplyTiming {
+    pub fn duration_ms(&self) -> i64 {
+        self.completed_ms - self.started_ms
+    }
+}
+
+// The response total is only needed until we match the next usage snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingReply {
+    timing: ReplyTiming,
+    response_total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ReplyState {
+    turn_id: Option<String>,
+    pending: Option<PendingReply>,
+}
+
 // A paginated rollout's physical cursor ID can differ from the logical thread
 // that owns its settings. Keep the latter across incremental reads.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SpeedState {
     thread_id: Option<String>,
     requested_tier: Option<String>,
     changed_since_usage: bool,
     provider_changed: bool,
-    previous_usage_ms: Option<i64>,
+    pub(crate) previous_usage_ms: Option<i64>,
     free_review: bool,
 }
 
@@ -79,17 +109,40 @@ pub(crate) struct ParserState {
     pub last_cumulative_usage: Option<TokenUsage>,
     pub parent_rollout_id: Option<String>,
     pub speed: SpeedState,
+    pub reply: ReplyState,
 }
 
 impl ParserState {
-    fn observe_provider(&mut self, provider: &str) {
+    pub(crate) fn observe_provider(&mut self, provider: &str) {
+        if self.model_provider.as_deref() != Some(provider) {
+            self.reply.pending = None;
+        }
         self.speed.provider_changed |= self.model_provider.as_deref() != Some(provider);
         self.model_provider = Some(provider.to_owned());
     }
 
     fn observe_model(&mut self, model: &str) {
+        if self.model.as_deref() != Some(model) {
+            self.reply.pending = None;
+        }
         self.speed.changed_since_usage |= self.model.as_deref() != Some(model);
         self.model = Some(model.to_owned());
+    }
+
+    fn owns_reply(&self, payload: &Value) -> bool {
+        let owner = self
+            .speed
+            .thread_id
+            .as_deref()
+            .or(self.rollout_id.as_deref());
+        owner.is_some()
+            && usage_label(payload.get("thread_id")) == owner
+            && self.reply.turn_id.is_some()
+            && usage_label(payload.get("turn_id")) == self.reply.turn_id.as_deref()
+            && matches!(
+                self.usage_boundary,
+                UsageBoundaryState::Regular | UsageBoundaryState::Started
+            )
     }
 }
 
@@ -106,7 +159,7 @@ pub(crate) enum LineResult {
     Ignored,
     Event(ParsedUsageEvent),
     SkippedInheritedUsage,
-    Warning(String),
+    Warning(String, Option<i64>),
 }
 
 #[cfg(test)]
@@ -137,7 +190,7 @@ pub(crate) fn parse_rollout_text(text: &str) -> ParsedRollout {
             Ok(LineResult::Ignored) => {}
             Ok(LineResult::Event(event)) => output.events.push(event),
             Ok(LineResult::SkippedInheritedUsage) => {}
-            Ok(LineResult::Warning(warning)) => output.warnings.push(warning),
+            Ok(LineResult::Warning(warning, _)) => output.warnings.push(warning),
             Err(error) if !complete_line => {
                 // A final line may still be being written by Codex. It is retried
                 // from the cursor on the next refresh and must not be reported as
@@ -154,8 +207,11 @@ pub(crate) fn parse_rollout_text(text: &str) -> ParsedRollout {
 }
 
 pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineResult, String> {
-    let value: Value =
-        serde_json::from_slice(line).map_err(|error| format!("会话日志 JSON 无法解析：{error}"))?;
+    let value: Value = serde_json::from_slice(line).map_err(|error| {
+        // A lost usage snapshot must not attach its timing to the next request.
+        state.reply.pending = None;
+        format!("会话日志 JSON 无法解析：{error}")
+    })?;
     let record_type = value.get("type").and_then(Value::as_str);
     let payload_type = value
         .get("payload")
@@ -221,6 +277,8 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
             Ok(LineResult::Ignored)
         }
         Some("event_msg") if payload_type == Some("task_started") => {
+            state.reply.turn_id = usage_label(value.pointer("/payload/turn_id")).map(str::to_owned);
+            state.reply.pending = None;
             if state.usage_boundary == UsageBoundaryState::AwaitingSubagentTaskStart {
                 // task_started identifies the child, but the no-marker format
                 // still needs the following valid turn_context to establish
@@ -242,6 +300,12 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
             Ok(LineResult::Ignored)
         }
         Some("turn_context") => {
+            if let Some(turn) = usage_label(value.pointer("/payload/turn_id")) {
+                if state.reply.turn_id.as_deref() != Some(turn) {
+                    state.reply.turn_id = Some(turn.to_owned());
+                    state.reply.pending = None;
+                }
+            }
             let payload = value.get("payload").and_then(Value::as_object);
             if let Some(model) = payload
                 .and_then(|payload| payload.get("model"))
@@ -298,6 +362,9 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
             // while keeping unowned speed settings out of child billing.
             if owned {
                 let tier = usage_label(settings.and_then(|s| s.get("service_tier")));
+                if state.speed.requested_tier.as_deref() != tier {
+                    state.reply.pending = None;
+                }
                 state.speed.changed_since_usage |= state.speed.requested_tier.as_deref() != tier;
                 state.speed.requested_tier = tier.map(str::to_owned);
             }
@@ -323,9 +390,64 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
             }
             Ok(LineResult::Ignored)
         }
+        Some("event_msg") if matches!(payload_type, Some("task_complete" | "turn_aborted")) => {
+            state.reply = ReplyState::default();
+            Ok(LineResult::Ignored)
+        }
+        Some("event_msg")
+            if payload_type == Some("item_completed")
+                && value.pointer("/payload/item/type").and_then(Value::as_str)
+                    == Some("AgentMessage") =>
+        {
+            let payload = &value["payload"];
+            if state.owns_reply(payload) {
+                state.reply.pending = (|| {
+                    let started_ms = payload.get("started_at_ms")?.as_i64()?;
+                    let completed_ms = payload.get("completed_at_ms")?.as_i64()?;
+                    let tokens = NonZeroU64::new(payload.get("content_token_count")?.as_u64()?)?;
+                    (started_ms > 0
+                        && completed_ms > started_ms
+                        && state
+                            .speed
+                            .previous_usage_ms
+                            .is_none_or(|prev| started_ms >= prev))
+                    .then_some(PendingReply {
+                        timing: ReplyTiming {
+                            tokens,
+                            started_ms,
+                            completed_ms,
+                        },
+                        response_total: None,
+                    })
+                })();
+            }
+            Ok(LineResult::Ignored)
+        }
+        Some("token_usage_record") if state.reply.pending.is_some() => {
+            // A token_count snapshot can arrive after tool execution. If the
+            // per-response record exists, require it to agree with that snapshot.
+            let payload = &value["payload"];
+            let total = payload
+                .pointer("/usage/total_tokens")
+                .and_then(Value::as_u64);
+            if !state.owns_reply(payload)
+                || total.is_none()
+                || payload.get("model").and_then(Value::as_str) != state.model.as_deref()
+            {
+                state.reply.pending = None;
+            } else if let Some(reply) = &mut state.reply.pending {
+                if reply.response_total.is_some() {
+                    state.reply.pending = None;
+                } else {
+                    reply.response_total = total;
+                }
+            }
+            Ok(LineResult::Ignored)
+        }
         Some("token_count") | Some("event_msg")
             if payload_type == Some("token_count") || record_type == Some("token_count") =>
         {
+            let reply = state.reply.pending.take();
             let ordinal = state.next_event_ordinal;
             state.next_event_ordinal = state.next_event_ordinal.saturating_add(1);
 
@@ -351,7 +473,7 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 .as_object()
                 .and_then(|info| info.get("last_token_usage"))
                 .filter(|usage| !usage.is_null())
-                .ok_or_else(|| "Token 事件缺少 last_token_usage。".to_owned())?;
+                .ok_or_else(|| "Token 事件缺少 last_token_usage。".to_owned());
 
             let timestamp = value
                 .get("timestamp")
@@ -360,18 +482,31 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                         .get("payload")
                         .and_then(|payload| payload.get("timestamp"))
                 })
-                .and_then(parse_timestamp)
-                .ok_or_else(|| "Token 事件缺少有效时间戳。".to_owned());
-            let timestamp = match timestamp {
-                Ok(timestamp) => timestamp,
-                Err(error) => return Ok(LineResult::Warning(error)),
+                .and_then(parse_timestamp);
+            // A cumulative delta can span several events, so a point timestamp
+            // only bounds an isolated per-event parsing failure.
+            let scoped_time = timestamp.filter(|_| {
+                state.last_cumulative_usage.is_none()
+                    && info.get("total_token_usage").is_none_or(Value::is_null)
+            });
+            let usage = match usage {
+                Ok(usage) => usage,
+                Err(error) => return Ok(LineResult::Warning(error, scoped_time)),
             };
-
-            let (last, quality) = parse_usage(usage)?;
+            let Some(timestamp) = timestamp else {
+                return Ok(LineResult::Warning(
+                    "Token 事件缺少有效时间戳。".into(),
+                    None,
+                ));
+            };
+            let (last, quality) = match parse_usage(usage) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(LineResult::Warning(error, scoped_time)),
+            };
             let (usage, quality) = match incremental_usage(info, last, quality, state) {
                 Ok(Some(usage)) => usage,
                 Ok(None) => return Ok(LineResult::Ignored),
-                Err(warning) => return Ok(LineResult::Warning(warning)),
+                Err(warning) => return Ok(LineResult::Warning(warning, None)),
             };
             // A delta spanning several requests cannot safely be assigned to
             // the latest speed after a switch. Duplicates above keep the flag.
@@ -398,6 +533,21 @@ pub(crate) fn parse_line(line: &[u8], state: &mut ParserState) -> Result<LineRes
                 None
             };
             Ok(LineResult::Event(ParsedUsageEvent {
+                reply: reply.and_then(|pending| {
+                    let r = pending.timing;
+                    (usage == last
+                        && r.started_ms > 0
+                        && r.completed_ms > r.started_ms
+                        && r.completed_ms <= timestamp
+                        && r.tokens.get()
+                            <= usage
+                                .output_tokens
+                                .saturating_sub(usage.reasoning_output_tokens)
+                        && pending
+                            .response_total
+                            .is_none_or(|total| total == usage.total_tokens))
+                    .then_some(r)
+                }),
                 ordinal,
                 occurred_at_ms: timestamp,
                 model: state.model.clone().unwrap_or_else(|| "unknown".into()),

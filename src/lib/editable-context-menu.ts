@@ -31,18 +31,15 @@ export function editableTargetKind(
   return target.isContentEditable ? "contenteditable" : null
 }
 
-export function replaceTextSelection(
-  value: string,
-  selectionStart: number,
-  selectionEnd: number,
-  insertion: string
-) {
-  const start = Math.max(0, Math.min(selectionStart, value.length))
-  const end = Math.max(start, Math.min(selectionEnd, value.length))
-  return {
-    value: `${value.slice(0, start)}${insertion}${value.slice(end)}`,
-    caret: start + insertion.length,
-  }
+// maxLength and the selection API both count UTF-16 code units.
+export function fitPaste(text: string, maxLength: number, retained: number) {
+  if (maxLength < 0 || text.length + retained <= maxLength) return text
+  const available = Math.max(0, maxLength - retained)
+  const last = text.charCodeAt(available - 1)
+  return text.slice(
+    0,
+    last >= 0xd800 && last <= 0xdbff ? available - 1 : available
+  )
 }
 
 export function selectedTextFromRange(
@@ -65,30 +62,5 @@ export function editableMenuAvailability({
   return {
     canCopy: selectedText.length > 0,
     canPaste: !readOnly,
-  }
-}
-
-export function clampMenuPosition({
-  x,
-  y,
-  menuWidth,
-  menuHeight,
-  viewportWidth,
-  viewportHeight,
-  margin = 8,
-}: {
-  x: number
-  y: number
-  menuWidth: number
-  menuHeight: number
-  viewportWidth: number
-  viewportHeight: number
-  margin?: number
-}) {
-  const maxX = Math.max(margin, viewportWidth - menuWidth - margin)
-  const maxY = Math.max(margin, viewportHeight - menuHeight - margin)
-  return {
-    x: Math.max(margin, Math.min(x, maxX)),
-    y: Math.max(margin, Math.min(y, maxY)),
   }
 }

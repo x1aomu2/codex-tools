@@ -8,6 +8,177 @@ use std::{fs, io::Write, path::PathBuf};
 
 const MODEL: &str = "gpt-6.3-astra";
 
+#[test]
+fn subscription_shrink_is_visible_and_never_reuses_a_removed_rate() {
+    use crate::subscription_pricing::{parse_catalog, tests::CARD};
+    for remove_model in [false, true] {
+        let fixture = Fixture::new();
+        fixture.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+        let complete = CARD.replace("GPT-6.2 Sol", "GPT-6.3 Astra");
+        let mut smaller = complete.replace("GPT-6.3 Astra<br />", "");
+        if remove_model {
+            smaller = smaller
+                .replace("<br />GPT-6.3 Astra", "")
+                .lines()
+                .filter(|line| !line.contains("<tr><td>GPT-6.3 Astra</td>"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let sync = |card: &str, offset| {
+            fixture
+                .ledger
+                .sync_subscription_catalog(
+                    fixture.start + offset,
+                    Some(parse_catalog(card, fixture.start + offset).unwrap()),
+                )
+                .unwrap()
+        };
+        assert!(sync(&complete, 100));
+        fixture.append(1000, Some("fast"));
+        assert!(sync(&smaller, 2000));
+        fixture.append(3000, Some("fast"));
+        assert!(fixture.refresh().subscription_pricing_warning.is_some());
+        assert!(!sync(&smaller, 4000));
+        assert!(!sync(&complete, 1500));
+        assert!(!sync(&complete, 3500));
+        assert!(sync(
+            &smaller.replace("1,000 credits", "1,100 credits"),
+            4500
+        ));
+        assert!(fixture.refresh().subscription_pricing_warning.is_some());
+        let rows = fixture.refresh().subscription_rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.estimated_microcredits.is_some()));
+        assert!(rows.iter().any(|row| row.estimated_microcredits.is_none()));
+        assert!(sync(&complete, 5000));
+        assert!(fixture.refresh().subscription_pricing_warning.is_none());
+    }
+}
+
+#[test]
+fn first_download_reports_missing_baseline_rates_only_for_affected_usage() {
+    use crate::subscription_pricing::{parse_catalog, tests::CARD};
+    for missing_model in [true, false] {
+        let fixture = Fixture::new();
+        fixture.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+        fixture.append(1000, Some("fast"));
+        let complete = CARD.replace("GPT-6.2 Sol", "GPT-6.3 Astra");
+        let first = if missing_model {
+            CARD.to_owned()
+        } else {
+            complete.replace("GPT-6.3 Astra<br />", "")
+        };
+        let sync = |document: &str, offset| {
+            fixture
+                .ledger
+                .sync_subscription_catalog(
+                    fixture.start + offset,
+                    Some(parse_catalog(document, fixture.start + offset).unwrap()),
+                )
+                .unwrap()
+        };
+        assert!(sync(&first, 2000));
+        assert!(fixture.refresh().subscription_pricing_warning.is_none());
+        fixture.append(3000, Some("fast"));
+        let overview = fixture.refresh();
+        assert!(overview.subscription_pricing_warning.is_some());
+        assert!(
+            overview
+                .subscription_rows
+                .iter()
+                .any(|r| r.estimated_microcredits.is_none())
+        );
+        assert!(
+            overview
+                .subscription_rows
+                .iter()
+                .any(|r| r.estimated_microcredits.is_some())
+        );
+        assert!(sync(&complete, 4000));
+        assert!(fixture.refresh().subscription_pricing_warning.is_none());
+        assert!(!sync(&complete, 6000));
+        assert!(!sync(&first, 5000));
+        // An earlier request finishing later still cannot replace or hide
+        // the newest result, even if it carries a later response timestamp.
+        assert!(
+            !fixture
+                .ledger
+                .sync_subscription_catalog(
+                    fixture.start + 5500,
+                    Some(parse_catalog(&first, fixture.start + 7000).unwrap())
+                )
+                .unwrap()
+        );
+        assert!(
+            !fixture
+                .ledger
+                .sync_subscription_catalog(fixture.start + 5900, None)
+                .unwrap()
+        );
+        assert!(fixture.refresh().subscription_pricing_warning.is_none());
+        assert_eq!(
+            super::subscription::catalogs(&fixture.ledger.open_connection().unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn missing_price_does_not_explain_pre_catalog_or_incomplete_usage() {
+    use crate::subscription_pricing::{parse_catalog, tests::CARD};
+    let fixture = Fixture::new();
+    fixture.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+    let at = fixture.start + 100;
+    fixture
+        .ledger
+        .sync_subscription_catalog(at, Some(parse_catalog(CARD, at).unwrap()))
+        .unwrap();
+    fixture.append(1000, Some("fast"));
+    assert!(fixture.refresh().subscription_pricing_warning.is_some());
+    let db = fixture.ledger.open_connection().unwrap();
+    db.execute("UPDATE subscription_usage SET complete=0", [])
+        .unwrap();
+    let incomplete = fixture.refresh();
+    assert_eq!(incomplete.subscription_rows[0].status, "unpriced");
+    assert!(incomplete.subscription_pricing_warning.is_none());
+    db.execute("UPDATE subscription_usage SET complete=1", [])
+        .unwrap();
+    // A full set of fields can still violate the quote's token invariants.
+    for (total, cached, reasoning) in [(11001, 8000, 300), (11000, 10001, 300), (11000, 8000, 1001)]
+    {
+        db.execute("UPDATE usage_events SET total_tokens=?1, cached_input_tokens=?2, reasoning_output_tokens=?3",
+            [total, cached, reasoning]).unwrap();
+        assert!(fixture.refresh().subscription_pricing_warning.is_none());
+    }
+    db.execute("UPDATE usage_events SET reasoning_output_tokens=300", [])
+        .unwrap();
+    assert!(fixture.refresh().subscription_pricing_warning.is_some());
+    // Move the synthetic usage and its collection epoch before the first
+    // available price, leaving the newest catalog unchanged.
+    let before = crate::subscription_pricing::BASELINE.fetched_at_ms - 1000;
+    db.execute("UPDATE usage_events SET occurred_at_ms=?1", [before])
+        .unwrap();
+    db.execute(
+        "UPDATE usage_metadata SET value=?1 WHERE key='usage_collection_started_at_ms'",
+        [before.to_string()],
+    )
+    .unwrap();
+    let early = fixture
+        .ledger
+        .query(UsageQuery {
+            range: UsageRange {
+                start_at_ms: before,
+                end_at_ms: before + 1,
+            },
+            group_by: UsageGroupBy::Account,
+        })
+        .unwrap();
+    assert_eq!(early.subscription_rows[0].status, "unpriced");
+    assert!(early.subscription_pricing_warning.is_none());
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
     ledger: UsageLedger,
@@ -79,6 +250,25 @@ impl Fixture {
         writeln!(file, "{usage}").unwrap();
     }
 
+    fn reply(&self, tier: &str, start: i64, duration: i64, tokens: u64) {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap();
+        for line in [
+            json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"speed",
+                "thread_settings":{"model":MODEL,"service_tier":tier}}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"speed","turn_id":"turn",
+                "item":{"type":"AgentMessage"},"content_token_count":tokens,
+                "started_at_ms":self.start+start,"completed_at_ms":self.start+start+duration}}),
+            json!({"type":"token_usage_record","payload":{"thread_id":"speed","turn_id":"turn",
+                "model":MODEL,"usage":{"total_tokens":11000}}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+
     fn range(&self) -> UsageRange {
         UsageRange {
             start_at_ms: self.start,
@@ -99,6 +289,162 @@ impl Fixture {
             })
             .unwrap()
     }
+}
+
+#[test]
+fn reply_speed_uses_only_timed_text_and_preserves_incremental_reads() {
+    let f = Fixture::new();
+    f.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+    f.reply("default", 100, 1000, 30);
+    assert!(f.refresh().rows.is_empty());
+    // A tool can run for seconds before the corresponding usage snapshot.
+    f.append(8000, None);
+    f.reply("priority", 9000, 1000, 100);
+    f.append(11000, None);
+    f.reply("fast", 12500, 3000, 180);
+    f.append(17000, None);
+    f.reply("ultrafast", 18000, 500, 120);
+    f.append(19000, None);
+    f.append(20000, None);
+    let view = f.refresh();
+    assert_eq!(view.totals.requests, 5);
+    assert_eq!(view.totals.tokens.output_tokens, 5000);
+    let speeds = &view.rows[0].output_speeds;
+    assert_eq!(
+        speeds
+            .iter()
+            .map(|s| (
+                s.tier.as_str(),
+                s.tokens,
+                s.duration_ms,
+                s.samples,
+                s.confirmed
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("standard", 30, 1000, 1, 0),
+            ("fast", 280, 4000, 2, 0),
+            ("ultrafast", 120, 500, 1, 0)
+        ]
+    );
+    let filtered = f
+        .ledger
+        .query(UsageQuery {
+            range: UsageRange {
+                start_at_ms: f.start + 11000,
+                end_at_ms: f.start + 17000,
+            },
+            group_by: UsageGroupBy::Model,
+        })
+        .unwrap();
+    assert_eq!(filtered.rows[0].output_speeds.len(), 1);
+    assert_eq!(filtered.rows[0].output_speeds[0].tokens, 100);
+    let scan = f
+        .ledger
+        .refresh(f.temp.path(), f.range().end_at_ms)
+        .unwrap();
+    assert_eq!((scan.events_added, scan.files_opened), (0, 0));
+}
+
+#[test]
+fn reply_speed_enriches_legacy_cursors_once_without_repricing_or_restoring_deleted_events() {
+    let f = Fixture::new();
+    f.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+    f.reply("priority", 1000, 2000, 90);
+    f.append(4000, None);
+    f.reply("default", 5000, 1000, 20);
+    f.append(7000, None);
+    assert_eq!(f.refresh().totals.requests, 2);
+    let db = f.ledger.open_connection().unwrap();
+    db.execute_batch(
+        "DELETE FROM usage_events WHERE event_ordinal=0;
+        UPDATE usage_events SET estimated_cost_microusd=735,cost_status='estimated';
+        DELETE FROM usage_output_samples;
+        UPDATE usage_cursors SET speed_state=json_remove(speed_state,'$.reply');",
+    )
+    .unwrap();
+    let view = f.refresh();
+    assert_eq!(view.totals.requests, 1);
+    assert_eq!(view.totals.estimated_cost_microusd, 735);
+    let speeds = &view.rows[0].output_speeds;
+    assert_eq!(speeds.len(), 1);
+    assert_eq!(
+        (speeds[0].tier.as_str(), speeds[0].tokens),
+        ("standard", 20)
+    );
+    assert_eq!(
+        f.ledger
+            .refresh(f.temp.path(), f.range().end_at_ms)
+            .unwrap()
+            .files_opened,
+        0
+    );
+}
+
+#[test]
+fn reply_speed_excludes_invalid_time_wrong_owners_and_mismatched_snapshots() {
+    let f = Fixture::new();
+    f.reply("fast", 1000, 1000, 100);
+    f.append(4000, None);
+    let valid = fs::read_to_string(&f.path).unwrap();
+    let mut damaged = valid.lines().collect::<Vec<_>>();
+    damaged.insert(damaged.len() - 1, "{");
+    let parsed = crate::usage_log::parse_rollout_text(&damaged.join("\n"));
+    assert_eq!(parsed.warnings.len(), 1);
+    assert_eq!(parsed.events.len(), 1);
+    assert!(parsed.events[0].reply.is_none());
+    for (from, to) in [
+        ("AgentMessage", "Reasoning"),
+        ("\"content_token_count\":100", "\"content_token_count\":0"),
+        ("content_token_count", "input_token_count"),
+        ("\"content_token_count\":100", "\"content_token_count\":701"),
+        ("\"total_tokens\":11000", "\"total_tokens\":11001"),
+        ("\"thread_id\":\"speed\"", "\"thread_id\":\"parent\""),
+        ("\"turn_id\":\"turn\"", "\"turn_id\":\"another\""),
+    ] {
+        let invalid = if from.contains("thread_id") {
+            valid.replace(from, to)
+        } else {
+            valid.replacen(from, to, 1)
+        };
+        assert_ne!(valid, invalid);
+        let parsed = crate::usage_log::parse_rollout_text(&invalid);
+        assert_eq!(parsed.events.len(), 1);
+        assert!(parsed.events[0].reply.is_none(), "{from}");
+    }
+    for (start, duration) in [(1000, 0), (2000, -500), (8000, 1000), (-100, 200)] {
+        let fixture = Fixture::new();
+        fixture.reply("priority", start, duration, 100);
+        fixture.append(4000, None);
+        assert!(fixture.refresh().rows[0].output_speeds.is_empty());
+    }
+}
+
+#[test]
+fn reply_speed_prefers_served_tier_and_keeps_non_subscription_samples_separate() {
+    let f = Fixture::new();
+    f.activate(UsageSourceKind::Provider, Some("api_key"), 1);
+    f.reply("fast", 1000, 2000, 96);
+    f.append(4000, None);
+    f.reply("unknown", 6000, 500, 26);
+    f.append(7000, None);
+    let text = fs::read_to_string(&f.path)
+        .unwrap()
+        .replace("openai", "custom")
+        .replace("\"service_tier\":\"unknown\"", "\"service_tier\":null")
+        .replacen(
+            "\"type\":\"token_count\"",
+            "\"type\":\"token_count\",\"actual_service_tier\":\"default\"",
+            1,
+        );
+    fs::write(&f.path, text).unwrap();
+    let view = f.refresh();
+    assert!(view.subscription_rows.is_empty());
+    assert_eq!(view.rows[0].source_kind, UsageSourceKind::Provider);
+    let rows = &view.rows[0].output_speeds;
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].tier.as_str(), rows[0].confirmed), ("standard", 1));
+    assert_eq!((rows[1].tier.as_str(), rows[1].confirmed), ("unknown", 0));
 }
 
 #[test]
@@ -286,6 +632,160 @@ fn a_later_provider_or_foreign_snapshot_cannot_move_earlier_usage_into_subscript
     assert_eq!(view.subscription_rows[0].model, MODEL);
     assert_eq!(view.subscription_rows[0].speed, "standard");
     assert_eq!(view.subscription_rows[0].requests, 2);
+    // The first event must stay excluded and the other two stay confirmed
+    // even when a switch homogenizes a previously mixed routing history.
+    for target in ["custom", "openai"] {
+        crate::provider_sync::repair_after_connection_switch_preserving_history_with_guard_at(
+            f.temp.path(),
+            target,
+            Some(&f.temp.path().join("repair.json")),
+            || Ok(true),
+        )
+        .unwrap();
+        let switched = f.refresh();
+        assert_eq!(switched.totals.requests, 3);
+        assert_eq!(switched.subscription_rows.len(), 1);
+        assert_eq!(switched.subscription_rows[0].requests, 2);
+        assert_eq!(switched.subscription_rows[0].speed, "standard");
+    }
+}
+
+#[test]
+fn partial_route_edits_do_not_change_the_provider_of_later_events() {
+    let f = Fixture::new();
+    f.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+    f.append(1000, Some("fast"));
+    assert_eq!(f.refresh().subscription_rows[0].requests, 1);
+    let log = fs::read_to_string(&f.path)
+        .unwrap()
+        .replacen("openai", "custom", 1);
+    fs::write(&f.path, log).unwrap();
+    f.append(2000, None);
+    assert_eq!(f.refresh().subscription_rows[0].requests, 2);
+}
+
+#[test]
+fn mixed_header_preserves_fast_only_for_exact_route_edits() {
+    for (header, trailing_custom, change_evidence) in [
+        ("custom", false, false),
+        ("custom", false, true),
+        ("custom", true, false),
+        ("custom", true, true),
+        ("openai", true, false),
+        ("openai", true, true),
+    ] {
+        let f = Fixture::new();
+        f.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+        f.append(1000, Some("fast"));
+        // Regardless of header or trailing settings, every token was official.
+        let mixed = fs::read_to_string(&f.path)
+            .unwrap()
+            .replacen("openai", header, 1)
+            .replacen(r#""id":"speed""#, r#""id":"speed","note":"abc""#, 1);
+        fs::write(&f.path, mixed).unwrap();
+        if trailing_custom {
+            // The cursor already names the destination, but there is no
+            // custom token before the repair to prove a two-route history.
+            let settings = json!({"type":"event_msg","payload":{
+                "type":"thread_settings_applied","thread_id":"speed",
+                "thread_settings":{"model":MODEL,"model_provider_id":"custom"}
+            }});
+            let mut file = fs::OpenOptions::new().append(true).open(&f.path).unwrap();
+            writeln!(file, "{settings}").unwrap();
+        }
+        let before = f.refresh();
+        assert_eq!(before.subscription_rows[0].speed, "fast");
+        f.activate(UsageSourceKind::Provider, Some("api_key"), 1500);
+        let repair =
+            crate::provider_sync::repair_after_connection_switch_preserving_history_with_guard_at(
+                f.temp.path(),
+                "custom",
+                Some(&f.temp.path().join("repair.json")),
+                || Ok(true),
+            )
+            .unwrap();
+        assert_eq!(repair.files_modified, 1);
+        if change_evidence {
+            // The usage event, tier and amount still match. This additional
+            // header edit must nevertheless fail full-prefix verification.
+            let changed = fs::read_to_string(&f.path).unwrap().replacen(
+                r#""note":"abc""#,
+                r#""note":"xyz""#,
+                1,
+            );
+            fs::write(&f.path, changed).unwrap();
+        }
+        f.append(2000, None);
+        let after = f.refresh();
+        assert_eq!(after.totals.requests, 2);
+        if change_evidence {
+            assert!(after.subscription_rows.is_empty());
+        } else {
+            assert_eq!(after.subscription_rows.len(), 1);
+            let row = &after.subscription_rows[0];
+            assert_eq!((row.speed.as_str(), row.requests), ("fast", 1));
+            assert_eq!(
+                row.estimated_microcredits,
+                before.subscription_rows[0].estimated_microcredits
+            );
+        }
+        assert_eq!(
+            f.ledger
+                .refresh(f.temp.path(), f.range().end_at_ms)
+                .unwrap()
+                .files_opened,
+            0
+        );
+    }
+}
+
+#[test]
+fn confirmed_fast_history_survives_real_route_repair_but_not_changed_usage() {
+    let f = Fixture::new();
+    f.activate(UsageSourceKind::Official, Some("openai_oauth"), 1);
+    f.append(1000, Some("fast"));
+    let before = f.refresh();
+    assert_eq!(before.subscription_rows[0].speed, "fast");
+    f.activate(UsageSourceKind::Provider, Some("api_key"), 1500);
+    let switch = |target| {
+        let result =
+            crate::provider_sync::repair_after_connection_switch_preserving_history_with_guard_at(
+                f.temp.path(),
+                target,
+                Some(&f.temp.path().join("repair.json")),
+                || Ok(true),
+            )
+            .unwrap();
+        assert_eq!(result.files_modified, 1);
+    };
+    switch("custom");
+    f.append(2000, None);
+    for target in [None, Some("openai"), Some("custom")] {
+        if let Some(target) = target {
+            switch(target);
+        }
+        let view = f.refresh();
+        assert_eq!(view.totals.requests, 2);
+        assert_eq!(view.subscription_rows.len(), 1);
+        let row = &view.subscription_rows[0];
+        assert_eq!((row.speed.as_str(), row.requests), ("fast", 1));
+        assert_eq!(
+            row.estimated_microcredits,
+            before.subscription_rows[0].estimated_microcredits
+        );
+        assert_eq!(
+            f.ledger
+                .refresh(f.temp.path(), f.range().end_at_ms)
+                .unwrap()
+                .files_opened,
+            0
+        );
+    }
+    let edited = fs::read_to_string(&f.path)
+        .unwrap()
+        .replace("\"fast\"", "\"standard\"");
+    fs::write(&f.path, edited).unwrap();
+    assert!(f.refresh().subscription_rows.is_empty());
 }
 
 #[test]
@@ -381,22 +881,27 @@ fn subscription_sync_preserves_event_time_versions_and_recovers_from_failure() {
     assert!(
         fixture
             .ledger
-            .sync_subscription_catalog(Some(catalog.clone()))
+            .sync_subscription_catalog(fixture.start + 2000, Some(catalog.clone()))
             .unwrap()
     );
     assert!(
         !fixture
             .ledger
-            .sync_subscription_catalog(Some(catalog.clone()))
+            .sync_subscription_catalog(fixture.start + 2001, Some(catalog.clone()))
             .unwrap()
     );
-    assert!(fixture.ledger.sync_subscription_catalog(None).unwrap());
+    assert!(
+        fixture
+            .ledger
+            .sync_subscription_catalog(fixture.start + 2002, None)
+            .unwrap()
+    );
     let failed = fixture.refresh();
     assert!(failed.subscription_pricing_warning.is_some());
     assert!(
         fixture
             .ledger
-            .sync_subscription_catalog(Some(catalog))
+            .sync_subscription_catalog(fixture.start + 2003, Some(catalog))
             .unwrap()
     );
     fixture.ledger.reprice(fixture.range()).unwrap();

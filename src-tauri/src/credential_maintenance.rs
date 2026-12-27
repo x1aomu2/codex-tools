@@ -16,16 +16,8 @@ pub(crate) const REFRESH_WINDOW_SECS: i64 = 2 * 24 * 60 * 60;
 pub(crate) const UNKNOWN_EXPIRY_RETRY_SECS: i64 = 24 * 60 * 60;
 pub(crate) const RETRY_DELAYS_SECS: [i64; 4] = [60, 5 * 60, 15 * 60, 60 * 60];
 
-fn codex_is_running(configured: Option<&str>) -> bool {
-    #[cfg(test)]
-    {
-        let _ = configured;
-        false
-    }
-    #[cfg(not(test))]
-    {
-        crate::platform::codex_app_running(configured)
-    }
+fn codex_is_running(configured: Option<&str>) -> Result<bool, AppError> {
+    crate::activation::codex_running_check(configured)()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +66,12 @@ pub(crate) fn maintenance_decision(
 
 fn save_refresh_state_if_changed(
     store: &Store,
-    id: &str,
+    account: &StoredOfficialAccount,
     previous: &CredentialRefreshState,
     next: CredentialRefreshState,
 ) -> Result<(), AppError> {
     if previous != &next {
-        store.save_credential_refresh_state(id, next)?;
+        store.save_credential_refresh_state(account, next)?;
     }
     Ok(())
 }
@@ -94,7 +86,7 @@ fn refreshed_state(previous: &CredentialRefreshState, now: i64) -> CredentialRef
         last_refresh_at: Some(now),
         last_sync_at: previous.last_sync_at,
         last_check_at: previous.last_check_at,
-        verification: previous.verification,
+        verification: LoginVerificationStatus::Unknown,
     }
 }
 
@@ -147,17 +139,18 @@ fn managed_by_codex_state(
     now: i64,
     synced: bool,
 ) -> CredentialRefreshState {
-    CredentialRefreshState {
-        status: CredentialRefreshStatus::ManagedByCodex,
-        last_attempt_at: previous.last_attempt_at,
-        last_success_at: previous.last_success_at,
-        next_retry_at: None,
-        retry_count: 0,
-        last_refresh_at: previous.last_refresh_at,
-        last_sync_at: synced.then_some(now).or(previous.last_sync_at),
-        last_check_at: previous.last_check_at,
-        verification: previous.verification,
+    let mut next = previous.clone();
+    if synced {
+        next.last_sync_at = Some(now);
     }
+    if previous.status != CredentialRefreshStatus::ReauthenticationRequired
+        && !previous.next_retry_at.is_some_and(|retry| retry > now)
+    {
+        next.status = CredentialRefreshStatus::ManagedByCodex;
+        next.next_retry_at = None;
+        next.retry_count = 0;
+    }
+    next
 }
 
 /// 统一后台和“检查/更新登录”入口。它只在 Codex 已停止时尝试 OAuth；
@@ -215,22 +208,26 @@ async fn maintain_account_with_running(
     proxy: &ChatProxyRegistry,
     id: &str,
     force: bool,
-    running: impl FnOnce(Option<&str>) -> bool,
+    running: impl FnOnce(Option<&str>) -> Result<bool, AppError>,
 ) -> Result<CredentialMaintenanceResult, AppError> {
     let _guard = activation.0.lock().await;
     let now = chrono::Utc::now().timestamp();
     let (account, mut state, active) = store.official_account_for_maintenance(id)?;
     let home = codex::home(&store.codex_home_setting()?);
     let configured = store.codex_app_setting()?;
-    if active && running(configured.as_deref()) {
-        let synced = sync_active_openai_credential(store, &home)?;
+    let managed = active && running(configured.as_deref())?;
+    let synced = active && sync_active_openai_credential(store, &home)?;
+    let account = if active {
+        // Sync can replay a pending credential even when auth.json is unchanged. Reload the state that was persisted atomically with the current token.
+        let (current, refresh, _) = store.official_account_for_maintenance(id)?;
+        state = refresh;
+        current
+    } else {
+        account
+    };
+    if managed {
         let next = managed_by_codex_state(&state, now, synced);
-        if synced {
-            // 严格更新凭据会清除旧维护状态；即使显示状态未变也必须重新写入。
-            store.save_credential_refresh_state(&account.id, next)?;
-        } else {
-            save_refresh_state_if_changed(store, &account.id, &state, next)?;
-        }
+        save_refresh_state_if_changed(store, &account, &state, next)?;
         return Ok(CredentialMaintenanceResult {
             account: store.official_account_view(&account.id)?,
             outcome: if synced {
@@ -241,28 +238,14 @@ async fn maintain_account_with_running(
         });
     }
 
-    // 停止后先接收 Codex 最后的 auth.json，再决定是否需要轮换凭据。
-    let synced = active && sync_active_openai_credential(store, &home)?;
     if synced {
-        // 从 Codex 的 auth.json 接收了较新的凭据时，只更新时间戳；
-        // 刷新成功与在线验证的结论仍由各自路径维护。
-        let next = CredentialRefreshState {
-            last_sync_at: Some(now),
-            ..state
-        };
-        store.save_credential_refresh_state(&account.id, next.clone())?;
-        state = next;
+        state.last_sync_at = Some(now);
+        store.save_credential_refresh_state(&account, state.clone())?;
     }
-    let account = store.official_account(&account.id)?;
     let decision = maintenance_decision(&account, &state, now, force);
     match decision {
         MaintenanceDecision::NotRefreshable => {
-            save_refresh_state_if_changed(
-                store,
-                &account.id,
-                &state,
-                not_refreshable_state(&state),
-            )?;
+            save_refresh_state_if_changed(store, &account, &state, not_refreshable_state(&state))?;
         }
         MaintenanceDecision::ReauthenticationRequired
         | MaintenanceDecision::WaitingRetry
@@ -272,7 +255,7 @@ async fn maintain_account_with_running(
                 last_attempt_at: Some(now),
                 ..state.clone()
             };
-            store.save_credential_refresh_state(&account.id, attempted)?;
+            store.save_credential_refresh_state(&account, attempted)?;
             match if force {
                 center.refresh_login(store, &account.id).await
             } else {
@@ -281,8 +264,10 @@ async fn maintain_account_with_running(
                     .await
             } {
                 Ok(result) if result.refreshed => {
-                    store
-                        .save_credential_refresh_state(&account.id, refreshed_state(&state, now))?;
+                    store.save_credential_refresh_state(
+                        &result.account,
+                        refreshed_state(&state, now),
+                    )?;
                     if active {
                         sync_active_codex_configuration(store, manager, proxy).await?;
                     }
@@ -294,7 +279,7 @@ async fn maintain_account_with_running(
                 Ok(_) => {}
                 Err(AppError::InvalidConfig(_)) => {
                     store.save_credential_refresh_state(
-                        &account.id,
+                        &account,
                         reauthentication_state(&state, now),
                     )?;
                     return Ok(CredentialMaintenanceResult {
@@ -303,7 +288,7 @@ async fn maintain_account_with_running(
                     });
                 }
                 Err(error) => {
-                    store.save_credential_refresh_state(&account.id, retry_state(&state, now))?;
+                    store.save_credential_refresh_state(&account, retry_state(&state, now))?;
                     tracing::warn!(
                         operation = "credential_maintenance_refresh",
                         account_id = account.id.as_str(),
@@ -341,19 +326,16 @@ async fn maintain_account_with_running(
 
 /// 只记录脱敏在线检查结论；它不改变刷新重试和成功时间。
 pub(crate) fn record_login_verification(
-    store: &Store,
-    id: &str,
+    refresh: &mut CredentialRefreshState,
     quota: &ProviderAccountQuota,
-) -> Result<(), AppError> {
-    let now = chrono::Utc::now().timestamp();
-    let (_, previous, _) = store.official_account_for_maintenance(id)?;
+) {
     let verification = match quota.status {
         QuotaStatus::Success => LoginVerificationStatus::Valid,
         QuotaStatus::Unauthorized
-            if quota
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("HTTP 402") || error.contains("HTTP 403")) =>
+            if matches!(
+                quota.error_http_status,
+                Some(reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::FORBIDDEN)
+            ) =>
         {
             LoginVerificationStatus::WorkspaceOrPermission
         }
@@ -363,14 +345,8 @@ pub(crate) fn record_login_verification(
         | QuotaStatus::Unsupported
         | QuotaStatus::Never => LoginVerificationStatus::CheckFailed,
     };
-    store.save_credential_refresh_state(
-        id,
-        CredentialRefreshState {
-            last_check_at: Some(now),
-            verification,
-            ..previous
-        },
-    )
+    refresh.last_check_at = Some(chrono::Utc::now().timestamp());
+    refresh.verification = verification;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,6 +401,76 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn relogin_invalidates_only_the_old_tokens_gates_and_inflight_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        let saved = store.save_official_account(&account(None)).unwrap();
+        let mut login = saved.clone();
+        let initial = CredentialRefreshState {
+            status: CredentialRefreshStatus::WaitingRetry,
+            next_retry_at: Some(i64::MAX),
+            retry_count: 3,
+            last_check_at: Some(1),
+            verification: LoginVerificationStatus::Valid,
+            ..Default::default()
+        };
+        store
+            .save_credential_refresh_state(&saved, initial.clone())
+            .unwrap();
+        login.credential.last_refresh = "2026-03-01T00:00:00Z".into();
+        store.save_official_account(&login).unwrap();
+        let current = || {
+            store
+                .official_account_view(&saved.id)
+                .unwrap()
+                .credential_refresh
+        };
+        assert_eq!(current(), initial);
+        login.credential.tokens.access_token = "updated-access".into();
+        store.save_official_account(&login).unwrap();
+        assert_eq!(current().verification, LoginVerificationStatus::Unknown);
+        assert_eq!(current().next_retry_at, Some(i64::MAX));
+        let late = ProviderAccountQuota {
+            status: QuotaStatus::Unauthorized,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.save_official_account_quota(&saved, late.clone(), true),
+            Err(AppError::StaleOperation)
+        ));
+        assert_eq!(current().verification, LoginVerificationStatus::Unknown);
+        assert_eq!(current().last_check_at, Some(1));
+        let previous = login.clone();
+        login.credential.tokens.refresh_token = "updated-refresh".into();
+        store.save_official_account(&login).unwrap();
+        assert_eq!(current().next_retry_at, None);
+        assert_eq!(current().retry_count, 0);
+        assert_eq!(current().status, CredentialRefreshStatus::Unknown);
+        assert!(matches!(
+            store.save_credential_refresh_state(&previous, initial),
+            Err(AppError::StaleOperation)
+        ));
+        let mut batch = vec![(previous, late.clone())];
+        store.save_official_account_quotas(&mut batch).unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(
+            store.official_account(&saved.id).unwrap().quota,
+            saved.quota
+        );
+        let fresh = ProviderAccountQuota {
+            status: QuotaStatus::Success,
+            ..Default::default()
+        };
+        store
+            .save_official_account_quota(&login, fresh.clone(), false)
+            .unwrap();
+        let mut delayed = vec![(login, late)];
+        store.save_official_account_quotas(&mut delayed).unwrap();
+        assert!(delayed.is_empty());
+        assert_eq!(store.official_account(&saved.id).unwrap().quota, fresh);
     }
 
     #[test]
@@ -509,40 +555,36 @@ mod tests {
         let store = Store::open(temp.path().join("data")).unwrap();
         let saved = store.save_official_account(&account(None)).unwrap();
 
-        for (quota, expected) in [
-            (
-                ProviderAccountQuota {
-                    status: QuotaStatus::Unauthorized,
-                    error: Some("HTTP 401".into()),
-                    ..ProviderAccountQuota::default()
-                },
-                LoginVerificationStatus::Invalid,
-            ),
-            (
-                ProviderAccountQuota {
-                    status: QuotaStatus::Unauthorized,
-                    error: Some("HTTP 402".into()),
-                    ..ProviderAccountQuota::default()
-                },
-                LoginVerificationStatus::WorkspaceOrPermission,
-            ),
-            (
-                ProviderAccountQuota {
-                    status: QuotaStatus::Unauthorized,
-                    error: Some("HTTP 403".into()),
-                    ..ProviderAccountQuota::default()
-                },
-                LoginVerificationStatus::WorkspaceOrPermission,
-            ),
-            (
-                ProviderAccountQuota {
-                    status: QuotaStatus::RateLimited,
-                    ..ProviderAccountQuota::default()
-                },
-                LoginVerificationStatus::CheckFailed,
-            ),
+        for (status, expected) in [
+            (401, LoginVerificationStatus::Invalid),
+            (402, LoginVerificationStatus::WorkspaceOrPermission),
+            (403, LoginVerificationStatus::WorkspaceOrPermission),
+            (429, LoginVerificationStatus::CheckFailed),
         ] {
-            record_login_verification(&store, &saved.id, &quota).unwrap();
+            let mut error = crate::official_quota::classify_http_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                None,
+                None,
+            );
+            // The diagnostic may be translated or even contain an unrelated status.
+            error.message = if status == 401 {
+                "HTTP 403"
+            } else {
+                "请求失败"
+            }
+            .into();
+            let mut quota = ProviderAccountQuota::default();
+            error.apply_to(&mut quota);
+            let quota = store
+                .save_official_account_quota(
+                    &store.official_account(&saved.id).unwrap(),
+                    quota,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(quota.error_http_status.unwrap().as_u16(), status);
+            let serialized = serde_json::to_value(&quota).unwrap();
+            assert!(serialized.get("errorHttpStatus").is_none());
             let state = store
                 .official_account_view(&saved.id)
                 .unwrap()
@@ -566,7 +608,7 @@ mod tests {
             ..CredentialRefreshState::default()
         };
         store
-            .save_credential_refresh_state(&saved.id, state.clone())
+            .save_credential_refresh_state(&saved, state.clone())
             .unwrap();
 
         let result = maintain_account_with_running(
@@ -577,7 +619,7 @@ mod tests {
             &ChatProxyRegistry::default(),
             &saved.id,
             false,
-            |_| false,
+            |_| Ok(false),
         )
         .await
         .unwrap();
@@ -587,6 +629,97 @@ mod tests {
             CredentialMaintenanceOutcome::ReauthenticationRequired
         );
         assert_eq!(result.account.credential_refresh, state);
+    }
+
+    #[tokio::test]
+    async fn sync_resets_gates_only_for_a_new_refresh_token() {
+        for (managed, rotated) in [(false, true), (true, true), (false, false), (true, false)] {
+            for status in [
+                CredentialRefreshStatus::ReauthenticationRequired,
+                CredentialRefreshStatus::WaitingRetry,
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().join("codex-home");
+                std::fs::create_dir_all(&home).unwrap();
+                let store = Store::open(temp.path().join("data")).unwrap();
+                store
+                    .update(|state| {
+                        state.codex.home = home.display().to_string();
+                        Ok(())
+                    })
+                    .unwrap();
+                let original = account(Some(chrono::Utc::now().timestamp() + 30 * 86400));
+                let saved = store.save_official_account(&original).unwrap();
+                store
+                    .connections_activate_official_account(&saved.id)
+                    .unwrap();
+                store
+                    .save_credential_refresh_state(
+                        &saved,
+                        CredentialRefreshState {
+                            status,
+                            last_attempt_at: Some(1),
+                            next_retry_at: Some(i64::MAX),
+                            verification: LoginVerificationStatus::Valid,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                store.record_official_refresh_attempt(&saved).unwrap();
+                let mut newer = original.credential;
+                newer.last_refresh = "2026-02-01T00:00:00Z".into();
+                if rotated {
+                    newer.tokens.refresh_token = "fixture-rotated".into();
+                }
+                std::fs::write(home.join("auth.json"), serde_json::to_vec(&newer).unwrap())
+                    .unwrap();
+                let result = maintain_account_with_running(
+                    &store,
+                    &AuthCenter::default(),
+                    &ConfigManager::default(),
+                    &ActivationLock::default(),
+                    &ChatProxyRegistry::default(),
+                    &saved.id,
+                    false,
+                    |_| Ok(managed),
+                )
+                .await
+                .unwrap();
+                let state = result.account.credential_refresh;
+                assert_eq!(
+                    store
+                        .read(|config| config
+                            .unconfirmed_official_refreshes
+                            .contains_key(&saved.id))
+                        .unwrap(),
+                    !rotated
+                );
+                assert!(state.last_sync_at.is_some());
+                if rotated {
+                    assert_eq!(state.verification, LoginVerificationStatus::Unknown);
+                    assert_eq!(state.next_retry_at, None);
+                    assert_eq!(state.last_attempt_at, None);
+                    assert_eq!(
+                        state.status,
+                        if managed {
+                            CredentialRefreshStatus::ManagedByCodex
+                        } else {
+                            CredentialRefreshStatus::Unknown
+                        }
+                    );
+                } else {
+                    assert_eq!(state.status, status);
+                    let managed_again = managed_by_codex_state(&state, 1_800_000_000, false);
+                    assert_eq!(managed_again, state);
+                    assert!(matches!(
+                        maintenance_decision(&account(None), &managed_again, 1_800_000_001, true),
+                        MaintenanceDecision::ReauthenticationRequired
+                            | MaintenanceDecision::WaitingRetry
+                    ));
+                    assert_eq!(state.next_retry_at, Some(i64::MAX));
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -615,7 +748,7 @@ mod tests {
             &ChatProxyRegistry::default(),
             &saved.id,
             false,
-            |_| true,
+            |_| Ok(true),
         )
         .await
         .unwrap();

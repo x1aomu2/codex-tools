@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::RwLock,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tauri::{Emitter, Manager};
@@ -121,6 +124,9 @@ struct NativeScope {
 
 struct Evaluation {
     expression: String,
+    deadline: tokio::time::Instant,
+    // Timeout and the socket task race to claim a queued evaluation.
+    claimed: Arc<AtomicBool>,
     result: oneshot::Sender<Result<Value, AppError>>,
 }
 
@@ -287,30 +293,62 @@ impl SessionBridge {
     }
 
     pub async fn evaluate(&self, expression: String) -> Result<Value, AppError> {
-        let sender = self
-            .sender
+        Self::evaluate_until(
+            &self.connection()?,
+            expression,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            false,
+        )
+        .await
+    }
+
+    fn connection(&self) -> Result<mpsc::Sender<Evaluation>, AppError> {
+        self.sender
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-            .ok_or_else(|| AppError::InvalidConfig(DISCONNECTED.into()))?;
-        let (tx, rx) = oneshot::channel();
-        sender
-            .send(Evaluation {
-                expression,
-                result: tx,
-            })
+            .ok_or_else(|| AppError::InvalidConfig(DISCONNECTED.into()))
+    }
+
+    async fn evaluate_until(
+        sender: &mpsc::Sender<Evaluation>,
+        expression: String,
+        deadline: tokio::time::Instant,
+        mutation: bool,
+    ) -> Result<Value, AppError> {
+        let claimed = Arc::new(AtomicBool::new(false));
+        let result = async {
+            let (tx, rx) = oneshot::channel();
+            tokio::time::timeout_at(
+                deadline,
+                sender.send(Evaluation {
+                    expression,
+                    deadline,
+                    claimed: claimed.clone(),
+                    result: tx,
+                }),
+            )
             .await
+            .map_err(|_| AppError::Internal("会话请求排队超时，未发送。".into()))?
             .map_err(|_| {
                 AppError::Internal("Codex 同步连接已中断；请重新连接并核对会话状态。".into())
             })?;
-        tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| {
-                AppError::Internal("等待 Codex 响应超时；请核对会话状态后再操作。".into())
-            })?
-            .map_err(|_| {
-                AppError::Internal("Codex 同步连接已中断；请核对操作是否已生效。".into())
-            })?
+            tokio::time::timeout_at(deadline, rx)
+                .await
+                .map_err(|_| {
+                    AppError::Internal("等待 Codex 响应超时；请核对会话状态后再操作。".into())
+                })?
+                .map_err(|_| {
+                    AppError::Internal("Codex 同步连接已中断；请核对操作是否已生效。".into())
+                })?
+        }
+        .await;
+        match result {
+            Err(error) if mutation && !claimed.swap(true, Ordering::AcqRel) => {
+                Ok(json!({"dispatched":false, "error":error.to_string()}))
+            }
+            other => other,
+        }
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, AppError> {
@@ -362,12 +400,51 @@ impl SessionBridge {
         ) {
             return Err(AppError::InvalidConfig("不支持的会话操作。".into()));
         }
-        self.evaluate(format!(
-            "window.__codexToolsSessionsV1.guardAndMutate({}, {}, {})",
-            json!(method),
-            json!(id),
-            json!(affected)
-        ))
+        // Start both clocks before enqueue. Leave time to receive a preflight refusal.
+        let expires_ms = chrono::Utc::now().timestamp_millis() + 29_000;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        // Never let a detached renderer submit a mutation on its own. Pin both
+        // evaluations to one socket and keep the original deadline throughout.
+        let Some(sender) = self.connection().ok() else {
+            return Ok(json!({"dispatched":false, "error":DISCONNECTED}));
+        };
+        let prepared = Self::evaluate_until(
+            &sender,
+            format!(
+                "window.__codexToolsSessionsV1.prepareMutation({}, {}, {}, {expires_ms})",
+                json!(method),
+                json!(id),
+                json!(affected)
+            ),
+            deadline,
+            false,
+        )
+        .await;
+        let token = match prepared {
+            Ok(value) => match value.get("token").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() => json!(token),
+                _ => {
+                    let reason = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("会话检查未完成，请重新确认操作范围。");
+                    return Ok(json!({"dispatched":false, "error":reason}));
+                }
+            },
+            Err(error) => return Ok(json!({"dispatched":false, "error":error.to_string()})),
+        };
+        if !self
+            .connection()
+            .is_ok_and(|current| current.same_channel(&sender))
+        {
+            return Ok(json!({"dispatched":false, "error":DISCONNECTED}));
+        }
+        Self::evaluate_until(
+            &sender,
+            format!("window.__codexToolsSessionsV1.commitMutation({token})"),
+            deadline,
+            true,
+        )
         .await
     }
 
@@ -625,30 +702,6 @@ fn replace_catalog(
     Ok(())
 }
 
-#[cfg(test)]
-fn subtree(id: &str, threads: &[NativeThread]) -> Vec<NativeThread> {
-    let mut selected = HashSet::from([id.to_string()]);
-    loop {
-        let before = selected.len();
-        for thread in threads {
-            if thread.parent.as_ref().is_some_and(|p| selected.contains(p)) {
-                selected.insert(thread.id.clone());
-            }
-        }
-        if before == selected.len() {
-            break;
-        }
-    }
-    let mut result: Vec<_> = threads
-        .iter()
-        .filter(|thread| thread.id != id && selected.contains(&thread.id))
-        .cloned()
-        .collect();
-    result.sort_by(|a, b| a.id.cmp(&b.id));
-    result.dedup_by(|a, b| a.id == b.id);
-    result
-}
-
 pub(crate) async fn run(app: tauri::AppHandle) {
     loop {
         let bridge = app.state::<SessionBridge>();
@@ -777,9 +830,13 @@ async fn run_connection(
             request = rx.recv() => {
                 let Some(request) = request else { break; };
                 settings.ensure_current(&store)?;
+                if request.result.is_closed() || tokio::time::Instant::now() >= request.deadline || request.claimed.swap(true, Ordering::AcqRel) {
+                    let _ = request.result.send(Err(AppError::Internal("会话请求已过期，未发送。".into())));
+                    continue;
+                }
                 let id = next_id; next_id += 1;
                 socket.send(Message::Text(evaluation_request(id, &request.expression).to_string())).await.map_err(|e| AppError::Internal(e.to_string()))?;
-                pending.insert(id, (request.result, tokio::time::Instant::now()+Duration::from_secs(29)));
+                pending.insert(id, (request.result, request.deadline));
             },
             message = socket.next() => {
                 let Some(message) = message else { break; };
@@ -945,6 +1002,68 @@ fn binding_event(value: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn evaluation_deadline_includes_waiting_in_a_full_queue() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let permit = sender.reserve().await.unwrap();
+        let result = SessionBridge::evaluate_until(
+            &sender,
+            "expired".into(),
+            tokio::time::Instant::now(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["dispatched"], false);
+        drop(permit);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn detached_preflight_cannot_commit_on_either_connection() {
+        for reconnect in [false, true] {
+            let bridge = SessionBridge::default();
+            let (old, mut old_rx) = mpsc::channel(2);
+            let (new, mut new_rx) = mpsc::channel(2);
+            *bridge.sender.write().unwrap() = Some(old);
+            let ids = ["root".into()];
+            let (result, ()) = tokio::join!(bridge.mutate("thread/delete", "root", &ids), async {
+                let read = old_rx.recv().await.unwrap();
+                assert!(read.expression.contains(".prepareMutation("));
+                if reconnect {
+                    *bridge.sender.write().unwrap() = Some(new);
+                    read.result.send(Ok(json!({"token":"old"}))).unwrap();
+                }
+                // Otherwise dropping the response simulates a socket lost
+                // during preflight, before the renderer returns its token.
+            });
+            assert_eq!(result.unwrap()["dispatched"], false);
+            assert!(old_rx.try_recv().is_err());
+            assert!(new_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_commit_reply_is_still_uncertain_and_not_retried() {
+        let bridge = SessionBridge::default();
+        let (sender, mut rx) = mpsc::channel(2);
+        *bridge.sender.write().unwrap() = Some(sender);
+        let ids = ["root".into()];
+        let (result, ()) = tokio::join!(bridge.mutate("thread/archive", "root", &ids), async {
+            let read = rx.recv().await.unwrap();
+            read.result.send(Ok(json!({"token":"once"}))).unwrap();
+            let commit = rx.recv().await.unwrap();
+            assert_eq!(commit.deadline, read.deadline);
+            assert_eq!(
+                commit.expression,
+                r#"window.__codexToolsSessionsV1.commitMutation("once")"#
+            );
+            commit.claimed.store(true, Ordering::Release);
+        });
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn empty_active_thread_absence_is_not_deletion_evidence() {
@@ -1305,22 +1424,6 @@ mod tests {
         assert_eq!(
             thread("error", None, "systemError").runtime().state,
             "unknown"
-        );
-    }
-    #[test]
-    fn descendants_include_archived_deep_children_but_not_unrelated_threads_or_cycles() {
-        let threads = vec![
-            thread("a", Some("root"), "idle"),
-            thread("b", Some("a"), "active"),
-            thread("other", Some("different"), "idle"),
-            thread("cycle", Some("cycle"), "idle"),
-        ];
-        assert_eq!(
-            subtree("root", &threads)
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
         );
     }
     #[test]

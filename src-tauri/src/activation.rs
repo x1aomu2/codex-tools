@@ -17,14 +17,16 @@ const CODEX_RUNNING_WARNING: &str =
 
 pub(crate) fn ensure_codex_stopped(store: &Store) -> Result<(), AppError> {
     let configured = store.codex_app_setting()?;
-    ensure_codex_stopped_if(codex_running_check(configured.as_deref())())
+    ensure_codex_stopped_if(codex_running_check(configured.as_deref())()?)
 }
 
-pub(crate) fn codex_running_check(configured: Option<&str>) -> impl Fn() -> bool + use<> {
+pub(crate) fn codex_running_check(
+    configured: Option<&str>,
+) -> impl Fn() -> Result<bool, AppError> + use<> {
     #[cfg(test)]
     {
         let _ = configured;
-        || false
+        || Ok(false)
     }
     #[cfg(not(test))]
     crate::platform::codex_running_check(configured)
@@ -36,7 +38,8 @@ pub(crate) async fn recover_interrupted_writes(store: &Store) -> Result<(), AppE
     let configured = store.codex_app_setting()?;
     tokio::task::spawn_blocking(move || {
         let running = codex_running_check(configured.as_deref());
-        crate::storage::recover_interrupted_writes(&home, || Ok(!running())).map_err(AppError::from)
+        crate::storage::recover_interrupted_writes(&home, || Ok(!running()?))
+            .map_err(AppError::from)
     })
     .await
     .map_err(|error| AppError::Internal(error.to_string()))?

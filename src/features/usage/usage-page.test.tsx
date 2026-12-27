@@ -15,6 +15,7 @@ import { mockCall } from "@/lib/ipc-mock"
 import { formatUsd } from "@/lib/format"
 import type { PricingRule, SubscriptionUsageRow, UsageOverview } from "@/types"
 import { UsagePage } from "./usage-page"
+import { usagePriceCoverage } from "./pricing"
 
 const callMock = vi.hoisted(() => vi.fn())
 vi.mock("@/lib/ipc", () => ({ call: callMock }))
@@ -130,7 +131,8 @@ it("没有确认的官方订阅行时保留原有费用视图，不从常规用�
 async function renderUsage(
   subscriptions: SubscriptionUsageRow[],
   groupBy: "model" | "account" = "model",
-  sourceKind: "official" | "provider" | "unattributed" = "official"
+  sourceKind: "official" | "provider" | "unattributed" = "official",
+  outputSpeeds?: UsageOverview["rows"][number]["outputSpeeds"]
 ) {
   const sample = (await mockCall(
     "usage_get_overview",
@@ -138,6 +140,7 @@ async function renderUsage(
   )) as UsageOverview
   const row = {
     ...sample.rows[0]!,
+    outputSpeeds,
     accountId: fast.accountId,
     sourceKind,
     model: groupBy === "model" ? fast.model : "多个模型",
@@ -167,6 +170,63 @@ async function renderUsage(
     name: groupBy === "model" ? /gpt-6.3-astra/ : /工作账号/,
   })
 }
+
+it("明细和详情按普通、Fast、Ultrafast 展示各自的正文输出速度", async () => {
+  const row = await renderUsage([fast], "model", "official", [
+    {
+      tier: "standard",
+      tokens: 62,
+      durationMs: 2000,
+      samples: 1,
+      confirmed: 1,
+    },
+    { tier: "fast", tokens: 280, durationMs: 4000, samples: 2, confirmed: 0 },
+    {
+      tier: "ultrafast",
+      tokens: 103,
+      durationMs: 800,
+      samples: 2,
+      confirmed: 1,
+    },
+    { tier: "unknown", tokens: 10, durationMs: 1000, samples: 1, confirmed: 0 },
+  ])
+  const rates = within(row).getByLabelText("正文输出速度")
+  expect(rates.textContent).toContain("普通 31.0 token/s")
+  expect(rates.textContent).toContain("Fast 70.0 token/s")
+  expect(rates.textContent).toContain("Ultrafast 128.8 token/s")
+  expect(rates.textContent).toContain("档位未知 10.0 token/s")
+  const reads = callMock.mock.calls.length
+  fireEvent.click(row)
+  const detail = within(await screen.findByRole("dialog"))
+  const speed = within(detail.getByRole("region", { name: "正文输出速度" }))
+  expect(speed.getByText("70.0 token/s")).toBeDefined()
+  expect(speed.getByText("2 条 · 按设置")).toBeDefined()
+  expect(speed.getByText("2 条 · 1 条按设置")).toBeDefined()
+  expect(detail.getByText("套餐 2×")).toBeDefined()
+  expect(callMock.mock.calls).toHaveLength(reads)
+})
+
+it("按账号聚合也显示第三方的实际计时，不套用官方套餐", async () => {
+  const row = await renderUsage([], "account", "provider", [
+    { tier: "flex", tokens: 75, durationMs: 2000, samples: 1, confirmed: 1 },
+  ])
+  expect(row.textContent).toContain("Flex 37.5 token/s")
+  fireEvent.click(row)
+  const detail = within(await screen.findByRole("dialog"))
+  expect(detail.getByText("37.5 token/s")).toBeDefined()
+  expect(detail.queryByText("官方账号用量")).toBeNull()
+})
+
+it("无有效计时时不把缺失速度展示为零或无穷大", async () => {
+  const row = await renderUsage([], "model", "official", [
+    { tier: "fast", tokens: 25, durationMs: 0, samples: 1, confirmed: 0 },
+  ])
+  expect(row.textContent).not.toContain("token/s")
+  fireEvent.click(row)
+  const detail = within(await screen.findByRole("dialog"))
+  expect(detail.getByText("暂无有效计时")).toBeDefined()
+  expect(detail.queryByText(/token\/s/)).toBeNull()
+})
 
 it("明细按模型合并，只在详情按档位列出官方参考价，不重复请求或显示积分", async () => {
   const standard: SubscriptionUsageRow = {
@@ -265,54 +325,82 @@ it.each(["model", "account"] as const)(
   }
 )
 
-it.each([null, 125_000])(
-  "明细有缺价时正确区分未定价与部分计价 %s",
-  async (amount) => {
-    const sample = (await mockCall(
-      "usage_get_overview",
-      undefined
-    )) as UsageOverview
-    const overview: UsageOverview = {
-      ...sample,
-      totals: {
-        ...sample.totals,
-        estimatedCostMicrousd: amount ?? 0,
-        unpricedTokens: 100,
+it.each([
+  ["unpriced", null],
+  ["unpriced", 125_000],
+  ["unattributed", null],
+  ["unattributed", 125_000],
+  ["unattributed", 0],
+  ["partial", 0],
+] as const)("明细与概览区分未定价与部分计价 %s %s", async (status, amount) => {
+  const sample = (await mockCall(
+    "usage_get_overview",
+    undefined
+  )) as UsageOverview
+  const overview: UsageOverview = {
+    ...sample,
+    totals: {
+      ...sample.totals,
+      estimatedCostMicrousd: amount ?? 0,
+      unpricedTokens: status === "unpriced" ? 100 : 0,
+      partialTokens: status === "partial" ? 100 : 0,
+      unattributedTokens: status === "unattributed" ? 100 : 0,
+    },
+    rows: [
+      {
+        ...sample.rows[0]!,
+        costStatus: status,
+        estimatedCostMicrousd: amount,
       },
-      rows: [
-        {
-          ...sample.rows[0]!,
-          costStatus: "unpriced",
-          estimatedCostMicrousd: amount,
-        },
-      ],
-    }
-    callMock.mockImplementation((command, args) =>
-      command === "usage_get_overview"
-        ? Promise.resolve(overview)
-        : mockUsage(command, args)
-    )
-    render(
-      <UsagePage
-        refreshRevision={0}
-        period={7}
-        groupBy="model"
-        providers={[]}
-        onRefresh={vi.fn()}
-      />
-    )
-    const row = await screen.findByRole("button", { name: /gpt-5.6/ })
-    if (amount == null) {
-      expect(screen.getAllByText("未定价")).toHaveLength(2)
-      expect(screen.queryByText(formatUsd(0))).toBeNull()
-    } else {
-      expect(screen.getByText("已计价部分")).toBeDefined()
-      expect(
-        within(row).getByText("部分计价 " + formatUsd(amount))
-      ).toBeDefined()
-    }
+    ],
   }
-)
+  callMock.mockImplementation((command, args) =>
+    command === "usage_get_overview"
+      ? Promise.resolve(overview)
+      : mockUsage(command, args)
+  )
+  render(
+    <UsagePage
+      refreshRevision={0}
+      period={7}
+      groupBy="model"
+      providers={[]}
+      onRefresh={vi.fn()}
+    />
+  )
+  const row = await screen.findByRole("button", { name: /gpt-5.6/ })
+  if (amount == null) {
+    expect(screen.getAllByText("未定价")).toHaveLength(2)
+    expect(screen.queryByText(formatUsd(0))).toBeNull()
+  } else {
+    expect(screen.getByText("已计价部分")).toBeDefined()
+    expect(within(row).getByText("部分计价 " + formatUsd(amount))).toBeDefined()
+  }
+})
+
+it("空记录、真实零价和订阅不会触发缺价，零价与未归属混合仍有已计价部分", async () => {
+  const sample = (await mockCall(
+    "usage_get_overview",
+    undefined
+  )) as UsageOverview
+  const zero = { ...sample.rows[0]!, estimatedCostMicrousd: 0 }
+  const totals = { ...sample.totals, estimatedCostMicrousd: 0 }
+  const coverage = (rows: UsageOverview["rows"]) =>
+    usagePriceCoverage({ ...sample, totals, rows })
+  expect(coverage([])).toBe("complete")
+  expect(coverage([zero])).toBe("complete")
+  expect(
+    coverage([
+      { ...zero, costStatus: "subscription", estimatedCostMicrousd: null },
+    ])
+  ).toBe("complete")
+  expect(
+    coverage([
+      zero,
+      { ...zero, costStatus: "unattributed", estimatedCostMicrousd: null },
+    ])
+  ).toBe("partial")
+})
 
 it("读取缓存期间退出用量页，不再启动价格同步", async () => {
   const cached = mockCall("usage_get_official_pricing", undefined)

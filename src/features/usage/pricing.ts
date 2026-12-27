@@ -4,18 +4,38 @@ import type {
   PricingRule,
   Provider,
   SubscriptionUsageRow,
+  UsageOverview,
   UsageRow,
 } from "@/types"
 
 const GLOBAL_SOURCE_VALUE = "__all_third_party_apis__"
 const PROVIDER_SOURCE_PREFIX = "__provider__:"
 
+function hasPriceGap(row: UsageRow) {
+  return (
+    row.costStatus === "partial" ||
+    row.costStatus === "unpriced" ||
+    row.costStatus === "unattributed"
+  )
+}
+
+export function usagePriceCoverage({ totals, rows }: UsageOverview) {
+  if (
+    totals.unpricedTokens > 0 ||
+    totals.partialTokens > 0 ||
+    totals.unattributedTokens > 0 ||
+    rows.some(hasPriceGap)
+  ) {
+    return rows.some((row) => row.estimatedCostMicrousd != null)
+      ? "partial"
+      : "missing"
+  }
+  return "complete"
+}
+
 export function usagePrice(row: UsageRow | SubscriptionUsageRow) {
   if (row.estimatedCostMicrousd == null) return "未定价"
-  const partial =
-    "partialCost" in row
-      ? row.partialCost
-      : row.costStatus === "partial" || row.costStatus === "unpriced"
+  const partial = "partialCost" in row ? row.partialCost : hasPriceGap(row)
   const price = formatUsd(row.estimatedCostMicrousd)
   return partial ? `部分计价 ${price}` : price
 }

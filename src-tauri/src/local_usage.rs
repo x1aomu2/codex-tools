@@ -1,10 +1,10 @@
 use crate::{
     models::{
-        ActivationRecord, AppError, BillingMode, CostStatus, PricingMatchKind, PricingRule,
-        PricingScope, PricingScopeKind, QuotaEstimate, QuotaEstimateWindowResult, RepriceResult,
-        SavePricingRule, TokenBreakdown, UsageGroupBy, UsageOverview, UsageQuery, UsageRange,
-        UsageRefreshResult, UsageRow, UsageSourceKind, UsageTotals, UsageTrend, UsageTrendPoint,
-        UsageWarning,
+        ActivationRecord, AppError, BillingMode, CostStatus, OutputSpeed, PricingMatchKind,
+        PricingRule, PricingScope, PricingScopeKind, QuotaEstimate, QuotaEstimateWindowResult,
+        RepriceResult, SavePricingRule, TokenBreakdown, UsageGroupBy, UsageOverview, UsageQuery,
+        UsageRange, UsageRefreshResult, UsageRow, UsageSourceKind, UsageTotals, UsageTrend,
+        UsageTrendPoint, UsageWarning,
     },
     official_pricing::OfficialPricingCatalog,
     pricing::{
@@ -132,10 +132,105 @@ pub(crate) struct UsageLedger {
     refresh_lock: Arc<Mutex<()>>,
 }
 
+// Keep committed parse warnings across incremental scans. The cursor itself
+// records incomplete tails, while transient read errors are retried.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RolloutGaps {
+    seen_at_ms: i64,
+    warnings: Vec<UsageWarning>,
+    pending_boundary: Option<UsageWarning>,
+    // Only unambiguous per-event errors can be narrowed to a time and account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scoped: Vec<i64>,
+    // A line with no usable timestamp stays unscoped even after a full replay.
+    #[serde(default)]
+    scope_checked: bool,
+    #[serde(default)]
+    omitted: usize,
+    // Preserve separate bursts across account switches. Only the overflow
+    // beyond the range budget is approximated by its enclosing interval.
+    omitted_ranges: Option<Vec<(i64, i64)>>,
+}
+
+impl RolloutGaps {
+    fn needs_warning_replay(&self) -> bool {
+        !self.scope_checked
+            && (self.warnings.len() >= MAX_WARNINGS_PER_ROLLOUT
+                || self.scoped.len() != self.warnings.len())
+    }
+
+    // Legacy scans persisted a rendered summary in the last display slot.
+    // Recover exactly that suffix; an earlier parse error was never collected.
+    fn legacy_warning_count(&self) -> Option<usize> {
+        let count = self.warnings.len();
+        let (visible, omitted) = if count < MAX_WARNINGS_PER_ROLLOUT {
+            (count, self.omitted)
+        } else {
+            let omitted = self
+                .warnings
+                .last()?
+                .message
+                .strip_prefix("此会话另有 ")?
+                .strip_suffix(" 条日志警告未显示。")?
+                .parse::<usize>()
+                .ok()?;
+            if omitted == 0 {
+                return None;
+            }
+            (count - 1, omitted)
+        };
+        // Keep the one-off queue bounded even with corrupt or very old
+        // summaries. Unverifiable warnings remain unscoped.
+        visible
+            .checked_add(omitted)
+            .filter(|&n| n > 0 && n <= MAX_WARNINGS_PER_ROLLOUT * MAX_WARNINGS_PER_ROLLOUT)
+    }
+
+    fn record(&mut self, message: String, time: Option<i64>, now: i64) {
+        self.seen_at_ms = now;
+        let time = time.filter(|t| (1..=now).contains(t));
+        if self.warnings.len() < MAX_WARNINGS_PER_ROLLOUT - 1 {
+            self.scoped.extend(time);
+            self.warnings.push(UsageWarning {
+                path: None,
+                message,
+            });
+        } else {
+            if self.omitted == 0 {
+                self.omitted_ranges = Some(Vec::new());
+            }
+            if let Some(t) = time {
+                if let Some(ranges) = self.omitted_ranges.as_mut() {
+                    let full = ranges.len() >= MAX_WARNINGS_PER_ROLLOUT;
+                    match ranges.last_mut() {
+                        Some((first, last))
+                            if full || (*first..=last.saturating_add(1)).contains(&t) =>
+                        {
+                            *first = (*first).min(t);
+                            *last = (*last).max(t);
+                        }
+                        _ => ranges.push((t, t)),
+                    }
+                }
+            } else {
+                self.omitted_ranges = None;
+            }
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
+}
+
+const SCAN_GAPS: &str = "unresolved_rollout_warnings";
+const CURSOR_RECHECKS: &str = "usage_cursor_rechecks_v1";
+const ACCOUNT_RECHECKS: &str = "cumulative_attribution_v4";
+const UNCONFIRMED_DELTA: &str = "累计用量（账号未确认）";
+// Earlier ledgers stored only the rendered warning text, without a kind.
+const PENDING_BOUNDARY_WARNING: &str =
+    "子任务日志尚未到达真实任务边界，已暂不统计继承历史 Token；后续刷新会继续处理。";
+
 struct FileRefreshResult {
     events_added: usize,
     events_skipped: usize,
-    partial_lines: usize,
     file_skipped: bool,
     warnings: Vec<UsageWarning>,
 }
@@ -162,6 +257,7 @@ struct DiscoveredRollout {
 
 struct RepriceEvent {
     event_id: String,
+    unattributed: bool,
     occurred_at_ms: i64,
     model: String,
     provider_id: Option<String>,
@@ -185,12 +281,26 @@ struct StoredCursor {
     file_modified_at_ms: Option<i64>,
     prefix_sha256: Option<String>,
     last_cumulative_usage: Option<crate::usage_log::TokenUsage>,
-    speed: Option<crate::usage_log::SpeedState>,
+    context: Option<CursorContext>,
+}
+
+// Keep the existing speed_state JSON readable in both directions. The
+// collection cutoff belongs to this physical cursor, never to its last path.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CursorContext {
+    #[serde(flatten)]
+    speed: crate::usage_log::SpeedState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_collection_bytes: Option<u64>,
+    // None is a cursor from before message timings were collected.
+    #[serde(default)]
+    reply: Option<crate::usage_log::ReplyState>,
 }
 
 #[derive(Debug, Clone)]
 struct UsageAggregate {
     key: String,
+    output_speeds: Vec<OutputSpeed>,
     model: String,
     source_kind: UsageSourceKind,
     provider_id: Option<String>,
@@ -243,6 +353,7 @@ enum ActivationResolution {
 #[derive(Debug, Clone)]
 enum AttributionOutcome {
     Confirmed(ActivationSnapshot),
+    Combined(UsageSourceKind),
     SourceOnly {
         source_kind: UsageSourceKind,
         display_name: String,
@@ -260,8 +371,25 @@ impl UsageLedger {
             database_path: Arc::new(database_path),
             refresh_lock: Arc::new(Mutex::new(())),
         };
-        let connection = ledger.open_connection()?;
+        let connection = Connection::open(ledger.database_path.as_ref())?;
+        // WAL can allocate the first page before the schema exists. Only a
+        // genuinely empty database can opt in without rebuilding the file.
+        let pages: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        if pages == 0 {
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
+        Self::configure_connection(&connection)?;
         initialize_schema(&connection)?;
+        // Additive cache, derived only from existing ledger events. Old
+        // versions can still use the ledger without knowing this table.
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_output_samples (
+               event_id TEXT PRIMARY KEY REFERENCES usage_events(event_id) ON DELETE CASCADE,
+               tier TEXT NOT NULL, confirmed INTEGER NOT NULL,
+               tokens INTEGER NOT NULL CHECK(tokens>0),
+               duration_ms INTEGER NOT NULL CHECK(duration_ms>0)
+             ) WITHOUT ROWID;",
+        )?;
         secure_file(&ledger.database_path)?;
         Ok(ledger)
     }
@@ -372,6 +500,59 @@ impl UsageLedger {
         };
         let official_catalog = load_official_catalog(&transaction)?;
         let pricing_rules = load_pricing_rule_records(&transaction)?;
+        let mut gaps = load_rollout_gaps(&transaction, now_utc_ms)?;
+        gaps.retain(|_, gap| gap.seen_at_ms >= now_utc_ms.saturating_sub(USAGE_RETENTION_MS));
+        // Scan the old cursor index once. An offline duplicate must not
+        // force another full GROUP BY on every refresh.
+        let saved = read_metadata(&transaction, CURSOR_RECHECKS)?;
+        let mut rechecks = match &saved {
+            Some(value) => serde_json::from_str(value).map_err(anyhow::Error::from)?,
+            None => {
+                let mut stmt = transaction.prepare(
+                    "SELECT last_path FROM usage_cursors WHERE last_path<>'' GROUP BY last_path HAVING COUNT(*)>1"
+                ).map_err(anyhow::Error::from)?;
+                stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))
+                    .map_err(anyhow::Error::from)?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()
+                    .map_err(anyhow::Error::from)?
+            }
+        };
+        // Older ledgers could price a combined delta at the last login even
+        // though the subscription check already rejected it. Recheck those
+        // candidate logs once by physical ID, even if archived or offline.
+        let saved_accounts = read_metadata(&transaction, ACCOUNT_RECHECKS)?;
+        let mut pending_accounts: BTreeSet<String> = if let Some(value) = &saved_accounts {
+            serde_json::from_str(value).map_err(anyhow::Error::from)?
+        } else {
+            let mut stmt = transaction.prepare(
+                "SELECT DISTINCT e.rollout_id FROM usage_events e
+                 WHERE e.event_ordinal>0 AND (e.source_kind='provider'
+                     OR (e.source_kind='official' AND e.account_id IS NOT NULL))
+                   AND NOT EXISTS (SELECT 1 FROM subscription_usage s WHERE s.event_id=e.event_id AND s.complete=1)",
+            ).map_err(anyhow::Error::from)?;
+            stmt.query_map([], |r| r.get(0))
+                .map_err(anyhow::Error::from)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(anyhow::Error::from)?
+        };
+        // Older ledgers could lack times even below the display limit.
+        // Re-read only those affected logs, without dropping their events.
+        rechecks.extend(
+            gaps.values()
+                .filter(|g| g.needs_warning_replay())
+                .filter_map(|g| g.warnings.first()?.path.as_ref().map(PathBuf::from)),
+        );
+        // Older scans used the raw log quality instead of the stored fallback
+        // quality. Correct only those statuses once, without changing any prices.
+        if transaction.execute(
+            "INSERT OR IGNORE INTO usage_metadata(key,value) VALUES ('stored_quality_status_v1','1')", []
+        ).map_err(anyhow::Error::from)? != 0 {
+            transaction.execute(
+                "UPDATE usage_events SET cost_status='partial'
+                 WHERE usage_quality='compatible_fallback' AND model_provider IS NULL
+                   AND cost_status IN ('estimated','subscription','unpriced')", []
+            ).map_err(anyhow::Error::from)?;
+        }
         let mut pending = pending_parser_upgrades(&transaction, &paths)?;
         let had_pending = !pending.is_empty();
         let context = UsageScanContext {
@@ -385,12 +566,19 @@ impl UsageLedger {
         for path in paths {
             result.files_scanned += 1;
             let upgrading = pending.contains(&path);
-            match refresh_file(&mut transaction, &path, context, upgrading) {
+            match refresh_file(
+                &mut transaction,
+                &path,
+                context,
+                upgrading,
+                &mut gaps,
+                &mut rechecks,
+                &mut pending_accounts,
+            ) {
                 Ok(file_result) => {
                     pending.remove(&path);
                     result.events_added += file_result.events_added;
                     result.events_skipped += file_result.events_skipped;
-                    result.partial_lines += file_result.partial_lines;
                     result.files_skipped += usize::from(file_result.file_skipped);
                     result.warnings.extend(file_result.warnings);
                 }
@@ -413,6 +601,24 @@ impl UsageLedger {
                 }
             }
         }
+        let checked = serde_json::to_string(&pending_accounts).map_err(anyhow::Error::from)?;
+        if saved_accounts.as_ref() != Some(&checked) {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO usage_metadata(key,value) VALUES (?1,?2)",
+                    params![ACCOUNT_RECHECKS, checked],
+                )
+                .map_err(anyhow::Error::from)?;
+        }
+        let remaining = serde_json::to_string(&rechecks).map_err(anyhow::Error::from)?;
+        if saved.as_ref() != Some(&remaining) {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO usage_metadata(key,value) VALUES (?1,?2)",
+                    params![CURSOR_RECHECKS, remaining],
+                )
+                .map_err(anyhow::Error::from)?;
+        }
         if !pending.is_empty() {
             let remaining = serde_json::to_string(&pending).map_err(anyhow::Error::from)?;
             transaction
@@ -431,8 +637,29 @@ impl UsageLedger {
                 .map_err(anyhow::Error::from)?;
         }
         transaction
-            .commit()
-            .map_err(|error| AppError::Internal(format!("提交本机用量事务失败：{error}")))?;
+            .execute(
+                "INSERT INTO usage_metadata(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value <> excluded.value",
+                params![
+                    SCAN_GAPS,
+                    serde_json::to_string(&gaps).map_err(anyhow::Error::from)?
+                ],
+            )
+            .map_err(anyhow::Error::from)?;
+        for gap in gaps.into_values() {
+            let omitted = (gap.omitted > 0).then(|| UsageWarning {
+                path: gap.warnings.first().and_then(|w| w.path.clone()),
+                message: format!("此会话另有 {} 条日志警告未显示。", gap.omitted),
+            });
+            result.warnings.extend(gap.warnings);
+            result.warnings.extend(omitted);
+            result.warnings.extend(gap.pending_boundary);
+        }
+        // Count committed tails even if a file is unchanged or temporarily unavailable.
+        result.partial_lines = transaction.query_row(
+            "SELECT COUNT(*) FROM usage_cursors WHERE byte_offset < file_length AND last_path<>'' AND updated_at_ms >= ?1",
+            [now_utc_ms.saturating_sub(USAGE_RETENTION_MS)], |row| row.get(0)
+        ).map_err(anyhow::Error::from)?;
 
         result.files_opened = result.files_scanned.saturating_sub(result.files_skipped);
         result.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -447,7 +674,7 @@ impl UsageLedger {
                 ),
             });
         }
-        connection
+        transaction
             .execute(
                 "INSERT INTO usage_metadata(key, value) VALUES ('last_refresh_warnings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -457,45 +684,14 @@ impl UsageLedger {
                 ],
             )
             .map_err(|error| AppError::Internal(format!("保存用量扫描警告失败：{error}")))?;
-
-        // 成功扫描后清理超过保留期的明细。保留游标，旧日志不会被重新导入；
-        // 即使清理 90 天前的数据，也不会删除任何 Codex 原始会话。
-        result.retention_days = USAGE_RETENTION_DAYS;
-        let cutoff_ms = now_utc_ms.saturating_sub(USAGE_RETENTION_MS);
-        result.events_pruned = connection
-            .execute(
-                "DELETE FROM usage_events WHERE occurred_at_ms < ?1",
-                params![cutoff_ms],
-            )
-            .map_err(|error| AppError::Internal(format!("清理过期本机用量失败：{error}")))?;
-
-        // 空闲页达到阈值时执行限量增量压缩，避免一次性大 VACUUM 阻塞刷新。
-        connection
-            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
-            .map_err(|error| AppError::Internal(format!("启用本机用量增量压缩失败：{error}")))?;
-        let freelist_before: i64 = connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
-            .map_err(|error| AppError::Internal(format!("读取本机用量空闲页失败：{error}")))?;
-        if freelist_before > FREELIST_VACUUM_THRESHOLD {
-            connection
-                .execute_batch(&format!(
-                    "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_LIMIT});"
-                ))
-                .map_err(|error| AppError::Internal(format!("本机用量增量压缩失败：{error}")))?;
-            let freelist_after: i64 = connection
-                .query_row("PRAGMA freelist_count", [], |row| row.get(0))
-                .map_err(|error| AppError::Internal(format!("读取本机用量空闲页失败：{error}")))?;
-            result.database_compacted = freelist_after < freelist_before;
-        }
-
-        connection
+        transaction
             .execute(
                 "INSERT INTO usage_metadata(key, value) VALUES ('last_refreshed_at_ms', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![now_utc_ms.to_string()],
             )
             .map_err(|error| AppError::Internal(format!("保存本机用量刷新时间失败：{error}")))?;
-        connection
+        transaction
             .execute(
                 "INSERT INTO usage_metadata(key, value) VALUES ('last_refresh_warning_count', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -508,6 +704,44 @@ impl UsageLedger {
                 ],
             )
             .map_err(|error| AppError::Internal(format!("保存本机用量刷新告警失败：{error}")))?;
+        transaction
+            .commit()
+            .map_err(|error| AppError::Internal(format!("提交本机用量事务失败：{error}")))?;
+
+        // 成功扫描后清理超过保留期的明细。保留游标，旧日志不会被重新导入；
+        // 即使清理 90 天前的数据，也不会删除任何 Codex 原始会话。
+        result.retention_days = USAGE_RETENTION_DAYS;
+        let cutoff_ms = now_utc_ms.saturating_sub(USAGE_RETENTION_MS);
+        result.events_pruned = connection
+            .execute(
+                "DELETE FROM usage_events WHERE occurred_at_ms < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(|error| AppError::Internal(format!("清理过期本机用量失败：{error}")))?;
+
+        // Existing NONE/FULL ledgers keep their mode. Never rebuild them during a scan.
+        let mode: i64 = connection
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .map_err(|error| AppError::Internal(format!("读取本机用量回收模式失败：{error}")))?;
+        if mode != 2 {
+            return Ok(result);
+        }
+        let freelist_before: i64 = connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .map_err(|error| AppError::Internal(format!("读取本机用量空闲页失败：{error}")))?;
+        if freelist_before > FREELIST_VACUUM_THRESHOLD {
+            // SQLite yields once per reclaimed page. Drive the statement to
+            // completion instead of stopping at the first result.
+            connection
+                .pragma(None, "incremental_vacuum", INCREMENTAL_VACUUM_LIMIT, |_| {
+                    Ok(())
+                })
+                .map_err(|error| AppError::Internal(format!("本机用量增量压缩失败：{error}")))?;
+            let freelist_after: i64 = connection
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+                .map_err(|error| AppError::Internal(format!("读取本机用量空闲页失败：{error}")))?;
+            result.database_compacted = freelist_after < freelist_before;
+        }
 
         Ok(result)
     }
@@ -568,6 +802,7 @@ impl UsageLedger {
                 let cost_status = aggregate_cost_status(&aggregate);
                 UsageRow {
                     key: aggregate.key,
+                    output_speeds: aggregate.output_speeds,
                     model: aggregate.model,
                     source_kind: aggregate.source_kind,
                     provider_id: aggregate.provider_id,
@@ -585,13 +820,8 @@ impl UsageLedger {
             })
             .collect();
 
-        let subscription_rows =
-            subscription::rows(&connection, effective_start, query.range.end_at_ms)?;
-        let subscription_pricing_warning = if subscription_rows.is_empty() {
-            None
-        } else {
-            read_metadata(&connection, subscription::WARNING_KEY)?
-        };
+        let (subscription_rows, subscription_pricing_warning) =
+            subscription::rows_and_warning(&connection, effective_start, query.range.end_at_ms)?;
         Ok(UsageOverview {
             subscription_rows,
             subscription_pricing_warning,
@@ -618,11 +848,17 @@ impl UsageLedger {
         if windows.is_empty() {
             return Ok(vec![]);
         }
-        let connection = self.open_read_connection().map_err(AppError::from)?;
+        let mut db = self.open_read_connection().map_err(AppError::from)?;
+        let connection = db.transaction().map_err(anyhow::Error::from)?;
         let collection_epoch = read_collection_epoch(&connection)?;
         let warning_count = read_metadata(&connection, "last_refresh_warning_count")?
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
+        let warning_times = if warning_count == 0 {
+            Some(Vec::new())
+        } else {
+            scoped_warning_times(&connection, canonical_account_id, warning_count)?
+        };
         let earliest_start = windows
             .iter()
             .map(|(seconds, reset_at, _)| {
@@ -654,7 +890,9 @@ impl UsageLedger {
 
         let mut statement = connection
             .prepare(
-                "WITH identity_map AS (
+                "WITH pending AS (
+                   SELECT value FROM json_each((SELECT value FROM usage_metadata WHERE key=?3))
+                 ), identity_map AS (
                    SELECT source_kind, provider_id, local_account_id, canonical_account_id
                    FROM (
                      SELECT source_kind, provider_id, local_account_id, canonical_account_id,
@@ -667,8 +905,12 @@ impl UsageLedger {
                    WHERE identity_rank = 1
                  )
                  SELECT usage_events.occurred_at_ms, usage_events.cost_status,
-                        usage_events.estimated_cost_microusd,
-                        identity_map.canonical_account_id
+                        CASE WHEN usage_events.usage_quality = 'complete'
+                             AND (usage_events.event_ordinal=0
+                                  OR usage_events.rollout_id NOT IN (SELECT value FROM pending)
+                                  OR EXISTS(SELECT 1 FROM subscription_usage s WHERE s.event_id=usage_events.event_id AND s.complete=1))
+                             THEN usage_events.estimated_cost_microusd END,
+                        CASE WHEN usage_events.source_kind='official' THEN identity_map.canonical_account_id END
                    FROM usage_events
               LEFT JOIN identity_map
                      ON identity_map.source_kind = usage_events.source_kind
@@ -680,19 +922,30 @@ impl UsageLedger {
                     AND identity_map.local_account_id = usage_events.account_id
                   WHERE usage_events.occurred_at_ms >= ?1
                     AND usage_events.occurred_at_ms < ?2
-                     AND usage_events.source_kind = 'official'
+                     AND (usage_events.source_kind = 'official'
+                          OR (usage_events.source_kind='unattributed' AND usage_events.source_name=?4)
+                          OR (usage_events.source_kind='provider' AND usage_events.event_ordinal>0
+                              AND usage_events.rollout_id IN (SELECT value FROM pending)))
                ORDER BY usage_events.occurred_at_ms, usage_events.event_ordinal",
             )
             .map_err(|error| AppError::Internal(format!("读取额度估算用量失败：{error}")))?;
         let rows = statement
-            .query_map(params![earliest_start, latest_end], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
+            .query_map(
+                params![
+                    earliest_start,
+                    latest_end,
+                    ACCOUNT_RECHECKS,
+                    UNCONFIRMED_DELTA
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
             .map_err(|error| AppError::Internal(format!("读取额度估算用量失败：{error}")))?;
         for row in rows {
             let (occurred_at_ms, cost_status, cost_microusd, event_canonical_account_id) =
@@ -741,7 +994,15 @@ impl UsageLedger {
                     .saturating_sub(state.window_seconds.saturating_mul(1_000));
                 let reason = if state.used_percent < 10.0 {
                     Some("额度已用比例低于 10%，样本不足，暂不估算。".into())
-                } else if warning_count > 0 {
+                } else if warning_times.as_ref().is_none_or(|times| {
+                    let end = state
+                        .reset_at
+                        .saturating_mul(1_000)
+                        .min(quota_snapshot_at_ms);
+                    times
+                        .iter()
+                        .any(|&(first, last)| first < end && last >= start)
+                }) {
                     Some("最近一次本机用量刷新或解析有告警，请刷新并确认用量完整后再估算。".into())
                 } else if collection_epoch.is_none_or(|epoch| epoch > start) {
                     Some("本机用量采集起点晚于该额度窗口起点，无法完整估算。".into())
@@ -1052,15 +1313,19 @@ impl UsageLedger {
         let mut usage_repriced = false;
         if let Some(catalog) = active.as_ref() {
             let applied = read_metadata(&tx, "official_pricing_repriced_version")?;
-            // The old, unprefixed marker could precede a scan that still used stale rates.
-            let version = format!("2:{}", catalog.version);
+            // v2 stopped at the fetch timestamp even if a scan committed later
+            // events before this transaction acquired the writer lock.
+            let version = format!("3:{}", catalog.version);
             if changed_rates || applied.as_deref() != Some(version.as_str()) {
                 let start = read_collection_epoch(&tx)?.unwrap_or(now_utc_ms);
+                // Local API rules may have been retired outside the user's
+                // selected repricing range. Catalog sync must not replay them.
                 usage_repriced = Self::reprice_in_transaction(
                     &tx,
                     start,
-                    now_utc_ms.saturating_add(1),
+                    i64::MAX,
                     Some(catalog),
+                    Some(UsageSourceKind::Official),
                 )?
                 .events_repriced
                     > 0;
@@ -1194,6 +1459,7 @@ impl UsageLedger {
             effective_start,
             range.end_at_ms,
             catalog.as_ref(),
+            None,
         )?;
         let catalogs = subscription::catalogs(&transaction)?;
         subscription::reprice(&transaction, effective_start, range.end_at_ms, &catalogs)
@@ -1207,21 +1473,36 @@ impl UsageLedger {
         effective_start: i64,
         end: i64,
         official_catalog: Option<&OfficialPricingCatalog>,
+        source_filter: Option<UsageSourceKind>,
     ) -> Result<RepriceResult, AppError> {
-        let rules = load_pricing_rule_records(transaction)?;
+        let rules = if source_filter == Some(UsageSourceKind::Official) {
+            Vec::new()
+        } else {
+            load_pricing_rule_records(transaction)?
+        };
         let rule_labels = pricing_rule_labels(&rules);
+        // The label index has no versions. Only a matched, unpriced event
+        // needs this lookup, and the rules are fixed for this transaction.
+        let unpriced_versions = std::cell::LazyCell::new(|| {
+            rules
+                .iter()
+                .map(|rule| (rule.id.as_str(), rule.version))
+                .collect::<HashMap<_, _>>()
+        });
         let mut statement = transaction
             .prepare(
                 "SELECT event_id, occurred_at_ms, model, provider_id, account_id,
                         input_tokens, cached_input_tokens, cache_write_input_tokens,
                         output_tokens, reasoning_output_tokens, total_tokens,
-                        usage_quality, source_kind
+                        usage_quality, source_kind, cost_status='unattributed'
                  FROM usage_events
-                 WHERE occurred_at_ms >= ?1 AND occurred_at_ms < ?2",
+                 WHERE occurred_at_ms >= ?1 AND occurred_at_ms < ?2
+                   AND (?3 IS NULL OR source_kind = ?3)",
             )
             .map_err(|error| AppError::Internal(format!("读取待重算用量失败：{error}")))?;
+        let source = source_filter.map(source_kind_text);
         let events = statement
-            .query_map(params![effective_start, end], |row| {
+            .query_map(params![effective_start, end, source], |row| {
                 Ok(RepriceEvent {
                     event_id: row.get(0)?,
                     occurred_at_ms: row.get(1)?,
@@ -1238,6 +1519,7 @@ impl UsageLedger {
                     },
                     usage_quality: row.get(11)?,
                     source_kind: parse_source_kind(&row.get::<_, String>(12)?),
+                    unattributed: row.get(13)?,
                 })
             })
             .map_err(|error| AppError::Internal(format!("读取待重算用量失败：{error}")))?
@@ -1251,6 +1533,9 @@ impl UsageLedger {
         };
         for event in events {
             if event.source_kind == UsageSourceKind::Unattributed
+                || (event.source_kind == UsageSourceKind::Official
+                    && event.unattributed
+                    && event.account_id.is_none())
                 || (event.source_kind == UsageSourceKind::Provider
                     && event.provider_id.is_none()
                     && event.account_id.is_none())
@@ -1279,44 +1564,22 @@ impl UsageLedger {
                     effective_at_ms: event.occurred_at_ms,
                 },
             );
-            let (rule_id, version, cost, status, is_unpriced) = match outcome {
+            let status = event_cost_status(&event.usage_quality, Some(&outcome));
+            let (rule_id, version, cost, is_unpriced) = match outcome {
                 PricingOutcome::Estimated {
                     cost_microusd,
                     rule_id,
                     version,
-                } => (
-                    Some(rule_id),
-                    Some(version),
-                    Some(cost_microusd),
-                    if event.usage_quality == "complete" {
-                        "estimated"
-                    } else {
-                        "partial"
-                    },
-                    false,
-                ),
-                PricingOutcome::Subscription { rule_id, version } => (
-                    Some(rule_id),
-                    Some(version),
-                    None,
-                    if event.usage_quality == "complete" {
-                        "subscription"
-                    } else {
-                        "partial"
-                    },
-                    false,
-                ),
-                PricingOutcome::Unpriced { rule_id, .. } => (
-                    rule_id,
-                    None,
-                    None,
-                    if event.usage_quality == "complete" {
-                        "unpriced"
-                    } else {
-                        "partial"
-                    },
-                    true,
-                ),
+                } => (Some(rule_id), Some(version), Some(cost_microusd), false),
+                PricingOutcome::Subscription { rule_id, version } => {
+                    (Some(rule_id), Some(version), None, false)
+                }
+                PricingOutcome::Unpriced { rule_id, .. } => {
+                    let version = rule_id
+                        .as_deref()
+                        .and_then(|id| unpriced_versions.get(id).copied());
+                    (rule_id, version, None, true)
+                }
             };
             let rule_name = pricing_rule_label_from(rule_id.as_deref(), &rule_labels);
             transaction
@@ -1341,12 +1604,17 @@ impl UsageLedger {
 
     fn open_connection(&self) -> anyhow::Result<Connection> {
         let connection = Connection::open(self.database_path.as_ref())?;
+        Self::configure_connection(&connection)?;
+        Ok(connection)
+    }
+
+    fn configure_connection(connection: &Connection) -> anyhow::Result<()> {
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        Ok(connection)
+        Ok(())
     }
 
     fn open_read_connection(&self) -> anyhow::Result<Connection> {
@@ -1753,6 +2021,124 @@ fn read_collection_epoch(connection: &Connection) -> Result<Option<i64>, AppErro
         .filter(|value| *value > 0))
 }
 
+// None keeps the conservative global block for old ledgers, unreadable files,
+// incomplete tails, ambiguous counters or warnings without a proven time.
+fn scoped_warning_times(
+    connection: &Connection,
+    account: &str,
+    count: usize,
+) -> Result<Option<Vec<(i64, i64)>>, AppError> {
+    let Some(raw) = read_metadata(connection, SCAN_GAPS)? else {
+        return Ok(None);
+    };
+    let gaps: BTreeMap<String, RolloutGaps> =
+        serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
+    if gaps.values().any(|g| {
+        g.pending_boundary.is_some()
+            || g.scoped.len() != g.warnings.len()
+            || (g.omitted > 0) != g.omitted_ranges.as_ref().is_some_and(|r| !r.is_empty())
+    }) || gaps
+        .values()
+        .map(|g| g.warnings.len() + usize::from(g.omitted > 0))
+        .sum::<usize>()
+        != count
+    {
+        return Ok(None);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT local_account_id, canonical_account_id FROM account_identity_aliases
+         WHERE source_kind='official' AND provider_id='__official__'
+         ORDER BY created_at_ms, rowid",
+        )
+        .map_err(anyhow::Error::from)?;
+    let aliases = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(anyhow::Error::from)?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()
+        .map_err(anyhow::Error::from)?;
+    let activations = load_activations(connection)?;
+    let affects = |active: &ActivationSnapshot| match active.source_kind {
+        UsageSourceKind::Provider => false,
+        UsageSourceKind::Unattributed => true,
+        UsageSourceKind::Official => active
+            .account_id
+            .as_ref()
+            .and_then(|id| aliases.get(id))
+            .is_none_or(|mapped| mapped == account),
+    };
+    let mut ranges = Vec::new();
+    for gap in gaps.into_values() {
+        ranges.extend(
+            gap.scoped
+                .into_iter()
+                .filter(|&t| activation_at(&activations, t).is_none_or(affects))
+                .map(|t| (t, t)),
+        );
+        for (mut first, last) in gap.omitted_ranges.unwrap_or_default() {
+            // Intersect with each activation before checking quota windows.
+            let start = activations.partition_point(|a| a.effective_at_ms <= first);
+            let mut active = start.checked_sub(1).map(|i| &activations[i]);
+            for next in activations[start..]
+                .iter()
+                .take_while(|a| a.effective_at_ms <= last)
+            {
+                if first < next.effective_at_ms && active.is_none_or(affects) {
+                    ranges.push((first, next.effective_at_ms - 1));
+                }
+                first = next.effective_at_ms;
+                active = Some(next);
+            }
+            if active.is_none_or(affects) {
+                ranges.push((first, last));
+            }
+        }
+    }
+    Ok(Some(ranges))
+}
+
+fn load_rollout_gaps(
+    connection: &Connection,
+    now: i64,
+) -> Result<BTreeMap<String, RolloutGaps>, AppError> {
+    if let Some(raw) = read_metadata(connection, SCAN_GAPS)? {
+        return serde_json::from_str(&raw)
+            .map_err(|e| AppError::Internal(format!("读取会话扫描警告失败：{e}")));
+    }
+    // Import the previous release's last scan only when a cursor was actually
+    // committed for the warned path. An I/O failure doesn't advance a cursor.
+    let mut gaps = BTreeMap::<String, RolloutGaps>::new();
+    if let Some(raw) = read_metadata(connection, "last_refresh_warnings")? {
+        let warnings: Vec<UsageWarning> =
+            serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
+        let refreshed = read_metadata(connection, "last_refreshed_at_ms")?
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .unwrap_or(now);
+        let mut stmt = connection
+            .prepare("SELECT rollout_id FROM usage_cursors WHERE last_path=?1 AND updated_at_ms=?2")
+            .map_err(anyhow::Error::from)?;
+        for warning in warnings {
+            let Some(path) = &warning.path else { continue };
+            let id: Option<String> = stmt
+                .query_row(params![path, refreshed], |row| row.get(0))
+                .optional()
+                .map_err(anyhow::Error::from)?;
+            if let Some(id) = id {
+                let gap = gaps.entry(id).or_default();
+                gap.seen_at_ms = refreshed;
+                if warning.message == PENDING_BOUNDARY_WARNING {
+                    gap.pending_boundary = Some(warning);
+                } else {
+                    gap.warnings.push(warning);
+                }
+            }
+        }
+    }
+    Ok(gaps)
+}
+
 fn pending_parser_upgrades(
     connection: &Connection,
     paths: &[PathBuf],
@@ -1764,7 +2150,7 @@ fn pending_parser_upgrades(
     };
     if read_metadata(connection, PARSER_VERSION_METADATA_KEY)?.as_deref() != Some(PARSER_VERSION) {
         let mut stmt = connection
-            .prepare("SELECT last_path FROM usage_cursors")
+            .prepare("SELECT last_path FROM usage_cursors WHERE last_path<>''")
             .map_err(anyhow::Error::from)?;
         for path in stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -1784,7 +2170,7 @@ fn clear_upgrading_rollout(
     path: &Path,
     discovered: &DiscoveredRollout,
     collection_epoch: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<String>> {
     connection.execute(
         "DELETE FROM usage_events WHERE rollout_id = ?1 AND occurred_at_ms >= ?2",
         params![discovered.rollout_id, collection_epoch],
@@ -1798,11 +2184,9 @@ fn clear_upgrading_rollout(
             params![collection_epoch, previous_owner, path.display().to_string()],
         )?;
     }
-    connection.execute(
-        "DELETE FROM usage_cursors WHERE rollout_id = ?1 OR last_path = ?2",
-        params![discovered.rollout_id, path.display().to_string()],
-    )?;
-    Ok(())
+    connection.prepare(
+        "DELETE FROM usage_cursors WHERE rollout_id = ?1 OR last_path = ?2 RETURNING rollout_id"
+    )?.query_map(params![discovered.rollout_id, path.display().to_string()], |row| row.get(0))?.collect()
 }
 
 fn initialize_collection_epoch(
@@ -1852,22 +2236,13 @@ fn initialize_collection_epoch(
         else {
             continue;
         };
-        let replayed_state = if discovered.is_subagent {
-            rollout_state(path, discovered.boundary_marker_required).map_err(|error| {
-                AppError::Internal(format!("初始化本机用量子任务边界失败：{error}"))
-            })?
-        } else {
-            rollout_state(path, discovered.boundary_marker_required)
-                .map_err(|error| AppError::Internal(format!("初始化本机用量上下文失败：{error}")))?
-        };
-        let usage_boundary = if discovered.is_subagent {
-            replayed_state.usage_boundary
-        } else {
-            UsageBoundaryState::Regular
-        };
+        let replayed_state = rollout_state(path, metadata.len(), initial_parser_state(&discovered))
+            .map_err(|error| AppError::Internal(format!("初始化本机用量上下文失败：{error}")))?;
+        let usage_boundary = replayed_state.usage_boundary;
         let rollout_id = discovered.rollout_id.clone();
         let prefix_sha256 = rollout_prefix_hasher(path, metadata.len())
             .map_err(|error| AppError::Internal(format!("初始化会话文件指纹失败：{error}")))?
+            .0
             .finalize_hex();
         let (next_event_ordinal, last_model, last_model_provider) = transaction
             .query_row(
@@ -1915,7 +2290,12 @@ fn initialize_collection_epoch(
                     now_utc_ms,
                     serde_json::to_string(&replayed_state.last_cumulative_usage)
                         .map_err(|error| AppError::Internal(error.to_string()))?,
-                    serde_json::to_string(&replayed_state.speed).map_err(anyhow::Error::from)?,
+                    serde_json::to_string(&CursorContext {
+                        speed: replayed_state.speed,
+                        reply: Some(replayed_state.reply),
+                        pre_collection_bytes: Some(metadata.len()),
+                    })
+                    .map_err(anyhow::Error::from)?,
                 ],
             )
             .map_err(|error| AppError::Internal(format!("保存本机用量文件游标失败：{error}")))?;
@@ -2034,6 +2414,9 @@ fn refresh_file(
     path: &Path,
     context: UsageScanContext<'_>,
     upgrading: bool,
+    gaps: &mut BTreeMap<String, RolloutGaps>,
+    rechecks: &mut BTreeSet<PathBuf>,
+    pending_accounts: &mut BTreeSet<String>,
 ) -> Result<FileRefreshResult, FileRefreshError> {
     let UsageScanContext {
         now_utc_ms,
@@ -2044,13 +2427,20 @@ fn refresh_file(
     let file_modified_at_ms = file_modified_at_ms(&metadata);
     // 先按路径和文件戳命中游标，避免每次刷新都读取 JSONL 头部来发现 rollout_id。
     // 只有新增、追加、截断或替换的文件才进入 discover_rollout/增量解析。
+    let recheck = rechecks.contains(path);
     if !upgrading
-        && unchanged_cursor_matches(transaction, path, metadata.len(), file_modified_at_ms)?
+        && !recheck
+        && unchanged_cursor_matches(
+            transaction,
+            path,
+            metadata.len(),
+            file_modified_at_ms,
+            pending_accounts,
+        )?
     {
         return Ok(FileRefreshResult {
             events_added: 0,
             events_skipped: 0,
-            partial_lines: 0,
             file_skipped: true,
             warnings: vec![],
         });
@@ -2062,7 +2452,6 @@ fn refresh_file(
         return Ok(FileRefreshResult {
             events_added: 0,
             events_skipped: 0,
-            partial_lines: 0,
             file_skipped: false,
             warnings: vec![UsageWarning {
                 path: Some(path.display().to_string()),
@@ -2072,24 +2461,70 @@ fn refresh_file(
     };
     let rollout_id = discovered.rollout_id.clone();
 
+    let recheck = recheck || pending_accounts.contains(&rollout_id);
     let cursor = if upgrading {
         None
     } else {
         load_cursor(transaction, &rollout_id)?
     };
+    let new_path_owner = recheck
+        || cursor
+            .as_ref()
+            .is_none_or(|c| c.last_path != path.to_string_lossy());
     let mut rebuild_rollout = discovered.is_subagent
         && discovered.boundary_marker_required
         && cursor
             .as_ref()
             .is_some_and(|cursor| cursor.subagent_boundary_mode == 2);
     let mut prefix_hasher = Sha256::new();
+    let mut inside_initial_line = false;
+    let mut rerouted = false;
+    let mut cutoff_verified = false;
     if !rebuild_rollout {
         rebuild_rollout = match cursor.as_ref() {
             Some(cursor) if cursor.byte_offset <= metadata.len() => {
                 match cursor.prefix_sha256.as_deref() {
                     Some(expected) => {
-                        prefix_hasher = rollout_prefix_hasher(path, cursor.byte_offset)?;
-                        prefix_hasher.clone().finalize_hex() != expected
+                        (prefix_hasher, inside_initial_line) =
+                            rollout_prefix_hasher(path, cursor.byte_offset)?;
+                        let current = prefix_hasher.clone().finalize_hex();
+                        cutoff_verified = current == expected;
+                        if !cutoff_verified && !inside_initial_line && cursor.context.is_some() {
+                            // Never opt a new custom event into subscription pricing.
+                            // A proven route-only change keeps the committed rows intact.
+                            if let (Some(old), Some(new)) = (
+                                cursor.last_model_provider.as_deref(),
+                                discovered.model_provider.as_deref(),
+                            ) {
+                                rerouted = provider_sync::is_routing_only_change(
+                                    path,
+                                    cursor.byte_offset,
+                                    old,
+                                    new,
+                                    expected,
+                                    &current,
+                                );
+                                // Only the byte-for-byte inverse proves that the
+                                // collection boundary stayed in the same place.
+                                cutoff_verified = rerouted;
+                                // A single reverse substitution cannot reconstruct
+                                // a previously mixed history. Compare its ordered
+                                // event and speed evidence without buffering the log.
+                                if !rerouted && matches!(new, "openai" | "custom") {
+                                    let mut verified = Sha256::new();
+                                    rerouted = committed_prefix_matches(
+                                        transaction,
+                                        path,
+                                        &discovered,
+                                        cursor,
+                                        collection_epoch,
+                                        &mut verified,
+                                        Some(new),
+                                    )? && verified.finalize_hex() == current;
+                                }
+                            }
+                        }
+                        current != expected && !rerouted
                     }
                     None => !committed_prefix_matches(
                         transaction,
@@ -2098,6 +2533,7 @@ fn refresh_file(
                         cursor,
                         collection_epoch,
                         &mut prefix_hasher,
+                        None,
                     )?,
                 }
             }
@@ -2107,8 +2543,18 @@ fn refresh_file(
     }
     // v9 cursors have no speed context. Replay their original events without
     // deleting or repricing any previously recorded API usage.
-    let enrich_speed = cursor.as_ref().is_some_and(|cursor| cursor.speed.is_none());
-    if !rebuild_rollout
+    let enrich_speed = cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.context.is_none());
+    let enrich_replies = cursor.as_ref().is_some_and(|c| {
+        c.context
+            .as_ref()
+            .is_none_or(|context| context.reply.is_none())
+    });
+    if !recheck
+        && !enrich_replies
+        && !rebuild_rollout
+        && !rerouted
         && !enrich_speed
         && cursor.as_ref().is_some_and(|cursor| {
             cursor.last_path == path.display().to_string()
@@ -2121,14 +2567,55 @@ fn refresh_file(
         return Ok(FileRefreshResult {
             events_added: 0,
             events_skipped: 0,
-            partial_lines: 0,
             file_skipped: true,
             warnings: vec![],
         });
     }
+    // A verified prefix may need warning times or speed context, never new
+    // charges. This also protects events pruned or predating collection.
+    let committed_end = cursor
+        .as_ref()
+        .filter(|_| !rebuild_rollout)
+        .map_or(0, |c| c.byte_offset);
+    // A verified cutoff inside a line predates collection, including v9
+    // cursors without speed state. Wait for its newline before replaying.
+    let initial_tail = inside_initial_line && !rebuild_rollout;
+    // Never let an old cutoff hide errors in a rewritten or unverifiable log.
+    let pre_collection_bytes = cursor
+        .as_ref()
+        .filter(|_| cutoff_verified)
+        .and_then(|c| c.context.as_ref()?.pre_collection_bytes)
+        .filter(|&end| end <= committed_end);
+    // A displaced rollout lost its warnings, but errors preceding collection
+    // were never warnings. Old cursors without a cutoff still replay in full.
+    let warning_start = if cursor.as_ref().is_some_and(|c| c.last_path.is_empty()) {
+        pre_collection_bytes.unwrap_or(0)
+    } else {
+        committed_end
+    };
+    // Legacy initial scans could advance ordinals but skip all complete
+    // snapshots. Recover that context once, only when this log changes.
+    let missing_baseline = !discovered.is_subagent
+        && cursor.as_ref().is_some_and(|c| {
+            c.next_event_ordinal > 0
+                && c.last_cumulative_usage.is_none()
+                && c.context
+                    .as_ref()
+                    .is_some_and(|context| context.speed.previous_usage_ms.is_none())
+        });
     let (offset, mut state) = match cursor {
-        Some(cursor)
-            if !rebuild_rollout && !enrich_speed && cursor.byte_offset <= metadata.len() =>
+        Some(mut cursor)
+            if initial_tail
+                || (!rebuild_rollout
+                    && !missing_baseline
+                    && !enrich_speed
+                    && !enrich_replies
+                    && !recheck
+                    && !gaps
+                        .get(&rollout_id)
+                        .is_some_and(RolloutGaps::needs_warning_replay)
+                    && warning_start == committed_end
+                    && cursor.byte_offset <= metadata.len()) =>
         {
             (
                 cursor.byte_offset,
@@ -2147,7 +2634,15 @@ fn refresh_file(
                     },
                     boundary_marker_required: discovered.boundary_marker_required,
                     last_cumulative_usage: cursor.last_cumulative_usage,
-                    speed: cursor.speed.unwrap_or_default(),
+                    reply: cursor
+                        .context
+                        .as_mut()
+                        .and_then(|context| context.reply.take())
+                        .unwrap_or_default(),
+                    speed: cursor
+                        .context
+                        .map(|context| context.speed)
+                        .unwrap_or_default(),
                     parent_rollout_id: discovered.parent_rollout_id.clone(),
                 },
             )
@@ -2158,6 +2653,11 @@ fn refresh_file(
         }
     };
 
+    if rerouted && offset > 0 {
+        if let Some(provider) = &discovered.model_provider {
+            state.observe_provider(provider);
+        }
+    }
     let mut file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| format!("无法定位会话文件游标：{error}"))?;
@@ -2166,8 +2666,9 @@ fn refresh_file(
 
     // Keep events and the cursor atomic without buffering a whole session in RAM.
     let savepoint = transaction.savepoint()?;
+    let mut previous_owners = Vec::new();
     if upgrading {
-        clear_upgrading_rollout(&savepoint, path, &discovered, collection_epoch)?;
+        previous_owners = clear_upgrading_rollout(&savepoint, path, &discovered, collection_epoch)?;
     } else if rebuild_rollout {
         savepoint.execute(
             "DELETE FROM usage_events WHERE rollout_id = ?1",
@@ -2176,13 +2677,39 @@ fn refresh_file(
     }
     let mut current_offset = offset;
     let mut events_added = 0;
-    let mut warnings = vec![];
-    let mut omitted_warnings = 0;
-    let mut partial_lines = 0;
+    // A legacy refresh can have started after earlier malformed lines. Recover
+    // evidence only for its recorded suffix, never add pre-collection warnings.
+    let legacy_count = gaps
+        .get(&rollout_id)
+        .filter(|g| offset == 0 && committed_end > 0 && g.needs_warning_replay())
+        .and_then(RolloutGaps::legacy_warning_count);
+    let mut warning_tail = std::collections::VecDeque::new();
+    let mut gap = if committed_end == 0 {
+        RolloutGaps::default()
+    } else {
+        gaps.get(&rollout_id).cloned().unwrap_or_default()
+    };
     let mut events_skipped = 0;
     let mut inherited_events_skipped = 0;
 
     loop {
+        if current_offset == committed_end && legacy_count == Some(warning_tail.len()) {
+            let mut recovered = RolloutGaps {
+                pending_boundary: gap.pending_boundary.clone(),
+                ..RolloutGaps::default()
+            };
+            for (message, time) in warning_tail.drain(..) {
+                recovered.record(message, time, gap.seen_at_ms);
+            }
+            if recovered.warnings.iter().map(|w| &w.message).eq(gap
+                .warnings
+                .iter()
+                .take(MAX_WARNINGS_PER_ROLLOUT - 1)
+                .map(|w| &w.message))
+            {
+                gap = recovered;
+            }
+        }
         let mut line_hasher = prefix_hasher.clone();
         let line = read_bounded_line(&mut reader, MAX_RECORD_LINE_BYTES, |chunk| {
             line_hasher.update(chunk);
@@ -2195,11 +2722,19 @@ fn refresh_file(
             if upgrading {
                 return Err("会话日志末行尚未写完。".into());
             }
-            partial_lines += 1;
             break;
         }
         prefix_hasher = line_hasher;
+        let before_collection = initial_tail && current_offset == offset;
+        // A line already in progress at activation predates collection too.
+        let skip_warning = current_offset < warning_start;
         current_offset = current_offset.saturating_add(line.bytes_read as u64);
+        if before_collection {
+            // Reconstruct model, ordinal, boundary and cumulative usage. The
+            // completed line itself must produce neither a charge nor a warning.
+            state = rollout_state(path, current_offset, initial_parser_state(&discovered))?;
+            continue;
+        }
         let trimmed = line.bytes.strip_suffix(b"\n").unwrap_or(&line.bytes);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
         if trimmed.is_empty() {
@@ -2212,39 +2747,75 @@ fn refresh_file(
             if upgrading {
                 return Err("会话日志行超过 8 MB。".into());
             }
+            state.reply = Default::default();
             Err("跳过超过 8 MB 的会话日志行。".to_owned())
         } else {
             parse_line(trimmed, &mut state)
         };
-        match parsed {
-            Ok(LineResult::Event(event)) => {
+        match parsed.unwrap_or_else(|message| LineResult::Warning(message, None)) {
+            LineResult::Event(event)
+                if current_offset <= committed_end
+                    && !enrich_speed
+                    && !(recheck
+                        && event.combined_since_ms.is_some()
+                        && activation_at(context.activations, event.occurred_at_ms)
+                            .is_some_and(|login| {
+                                combined_source(context.activations, &event, login).is_some()
+                            })) =>
+            {
+                // Backfill only an existing, byte-verified event. Never reinsert
+                // old tokens or change their pricing or login attribution.
+                if enrich_replies
+                    && event.reply.is_some()
+                    && event.occurred_at_ms >= collection_epoch
+                {
+                    record_output_sample(
+                        &savepoint,
+                        &event_id(&rollout_id, &event),
+                        &event,
+                        collection_epoch,
+                    )?;
+                }
+            }
+            LineResult::Event(event) => {
                 if event.occurred_at_ms < collection_epoch
                     || (enrich_speed
                         && event.occurred_at_ms < now_utc_ms.saturating_sub(USAGE_RETENTION_MS))
                 {
                     events_skipped += 1;
-                } else if insert_event(&savepoint, &rollout_id, &event, context, enrich_speed)? {
+                } else if insert_event(
+                    &savepoint,
+                    &rollout_id,
+                    &event,
+                    context,
+                    current_offset <= committed_end,
+                )? {
                     events_added += 1;
                 }
             }
-            Ok(LineResult::Ignored) => {}
-            Ok(LineResult::SkippedInheritedUsage) => {
+            LineResult::Ignored => {}
+            LineResult::SkippedInheritedUsage => {
+                if current_offset <= committed_end && skip_warning {
+                    continue;
+                }
                 events_skipped += 1;
                 inherited_events_skipped += 1;
             }
-            Ok(LineResult::Warning(message)) | Err(message) => {
+            LineResult::Warning(message, time) => {
                 if upgrading {
                     return Err(message.into());
                 }
-                events_skipped += 1;
-                if warnings.len() < MAX_WARNINGS_PER_ROLLOUT - 1 {
-                    warnings.push(UsageWarning {
-                        path: Some(path.display().to_string()),
-                        message,
-                    });
-                } else {
-                    omitted_warnings += 1;
+                if current_offset <= committed_end && skip_warning {
+                    if let Some(count) = legacy_count {
+                        if warning_tail.len() == count {
+                            warning_tail.pop_front();
+                        }
+                        warning_tail.push_back((message, time));
+                    }
+                    continue;
                 }
+                events_skipped += 1;
+                gap.record(message, time, now_utc_ms);
             }
         }
     }
@@ -2252,11 +2823,13 @@ fn refresh_file(
     if reader.get_ref().limit() != 0 {
         return Err("读取会话文件时文件被截短，下次扫描将重试。".into());
     }
-    if omitted_warnings > 0 {
-        warnings.push(UsageWarning {
-            path: Some(path.display().to_string()),
-            message: format!("此会话另有 {omitted_warnings} 条日志警告未显示。"),
-        });
+    if !upgrading && new_path_owner {
+        // Detach only the path. Keep the prefix digest so an old ID that
+        // reappears elsewhere can still detect rewrites and rebuild its events.
+        previous_owners = savepoint.prepare_cached(
+            "UPDATE usage_cursors SET last_path='' WHERE last_path=?1 AND rollout_id<>?2 RETURNING rollout_id"
+        )?.query_map(params![path.display().to_string(),rollout_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
     }
     savepoint.execute(
         UPSERT_USAGE_CURSOR_SQL,
@@ -2277,33 +2850,53 @@ fn refresh_file(
             now_utc_ms,
             serde_json::to_string(&state.last_cumulative_usage)
                 .map_err(|error| format!("保存累计 Token 基线失败：{error}"))?,
-            serde_json::to_string(&state.speed)
-                .map_err(|error| format!("保存订阅速度状态失败：{error}"))?,
+            serde_json::to_string(&CursorContext {
+                speed: state.speed,
+                reply: Some(state.reply),
+                pre_collection_bytes,
+            })
+            .map_err(|error| format!("保存订阅速度状态失败：{error}"))?,
         ],
     )?;
     savepoint.commit()?;
 
-    if inherited_events_skipped > 0
-        && matches!(
-            state.usage_boundary,
-            UsageBoundaryState::AwaitingSubagentTaskStart
-                | UsageBoundaryState::AwaitingSubagentBoundaryMarker
-        )
-    {
-        warnings.push(UsageWarning {
+    // Mutate the in-memory index only after the matching cursor has committed.
+    // A failed replay leaves the original evidence intact.
+    rechecks.remove(path);
+    pending_accounts.remove(&rollout_id);
+    for owner in previous_owners {
+        gaps.remove(&owner);
+    }
+    gaps.remove(&rollout_id);
+    if !matches!(
+        state.usage_boundary,
+        UsageBoundaryState::AwaitingSubagentTaskStart
+            | UsageBoundaryState::AwaitingSubagentBoundaryMarker
+    ) {
+        gap.pending_boundary = None;
+    } else if inherited_events_skipped > 0 {
+        gap.seen_at_ms = now_utc_ms;
+        gap.pending_boundary = Some(UsageWarning {
             path: Some(path.display().to_string()),
-            message:
-                "子任务日志尚未到达真实任务边界，已暂不统计继承历史 Token；后续刷新会继续处理。"
-                    .into(),
+            message: PENDING_BOUNDARY_WARNING.into(),
         });
     }
-
+    if !gap.warnings.is_empty() || gap.pending_boundary.is_some() {
+        gap.scope_checked = true;
+        for warning in gap
+            .warnings
+            .iter_mut()
+            .chain(gap.pending_boundary.iter_mut())
+        {
+            warning.path = Some(path.display().to_string());
+        }
+        gaps.insert(rollout_id, gap);
+    }
     Ok(FileRefreshResult {
         events_added,
         events_skipped,
-        partial_lines,
         file_skipped: false,
-        warnings,
+        warnings: vec![],
     })
 }
 
@@ -2325,16 +2918,27 @@ impl Sha256Hex for Sha256 {
     }
 }
 
-fn rollout_prefix_hasher(path: &Path, length: u64) -> Result<Sha256, String> {
+fn rollout_prefix_hasher(path: &Path, length: u64) -> Result<(Sha256, bool), String> {
     let file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
-    let mut reader = file.take(length);
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(length));
     let mut hasher = Sha256::new();
-    let copied = std::io::copy(&mut reader, &mut hasher)
-        .map_err(|error| format!("验证会话文件前缀失败：{error}"))?;
-    if copied != length {
+    let mut inside_line = false;
+    loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|error| format!("验证会话文件前缀失败：{error}"))?;
+        if bytes.is_empty() {
+            break;
+        }
+        inside_line = !bytes.ends_with(b"\n");
+        hasher.update(bytes);
+        let length = bytes.len();
+        reader.consume(length);
+    }
+    if reader.get_ref().limit() != 0 {
         return Err("验证会话文件前缀时文件长度发生变化。".into());
     }
-    Ok(hasher)
+    Ok((hasher, inside_line))
 }
 
 fn initial_parser_state(discovered: &DiscoveredRollout) -> ParserState {
@@ -2351,6 +2955,7 @@ fn initial_parser_state(discovered: &DiscoveredRollout) -> ParserState {
         boundary_marker_required: discovered.boundary_marker_required,
         last_cumulative_usage: None,
         speed: Default::default(),
+        reply: Default::default(),
         parent_rollout_id: discovered.parent_rollout_id.clone(),
     }
 }
@@ -2362,6 +2967,7 @@ fn committed_prefix_matches(
     cursor: &StoredCursor,
     collection_epoch: i64,
     hasher: &mut Sha256,
+    reroute: Option<&str>,
 ) -> Result<bool, String> {
     let file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
     let mut reader = BufReader::new(file);
@@ -2369,16 +2975,35 @@ fn committed_prefix_matches(
     let mut offset = 0u64;
     let mut statement = connection
         .prepare(
-            "SELECT event_ordinal, event_id FROM usage_events
-             WHERE rollout_id = ?1 ORDER BY event_ordinal",
+            "SELECT e.event_ordinal, e.event_id, e.model_provider, s.event_id IS NOT NULL,
+                    s.requested_tier, s.actual_tier, s.plan_type, s.free_review, s.complete
+               FROM usage_events e LEFT JOIN subscription_usage s USING(event_id)
+              WHERE e.rollout_id = ?1 ORDER BY e.event_ordinal",
         )
         .map_err(|error| format!("读取待验证会话用量失败：{error}"))?;
     let mut stored_events = statement
         .query_map(params![discovered.rollout_id], |row| {
-            Ok((i64_to_u64(row.get(0)?)?, row.get::<_, String>(1)?))
+            let speed = if reroute.is_some() && row.get::<_, bool>(3)? {
+                Some((
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, bool>(7)?,
+                    row.get::<_, bool>(8)?,
+                ))
+            } else {
+                None
+            };
+            Ok((
+                i64_to_u64(row.get(0)?)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                speed,
+            ))
         })
         .map_err(|error| format!("验证会话用量失败：{error}"))?;
 
+    let mut original_routes = (false, false);
     while offset < cursor.byte_offset {
         let line = read_bounded_line(&mut reader, MAX_RECORD_LINE_BYTES, |chunk| {
             hasher.update(chunk)
@@ -2393,17 +3018,50 @@ fn committed_prefix_matches(
         offset = offset.saturating_add(line.bytes_read as u64);
         let trimmed = line.bytes.strip_suffix(b"\n").unwrap_or(&line.bytes);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if reroute.is_some() && (line.truncated || trimmed.len() > MAX_RECORD_LINE_BYTES) {
+            return Ok(false);
+        }
         if trimmed.is_empty() || line.truncated || trimmed.len() > MAX_RECORD_LINE_BYTES {
             continue;
         }
-        if let Ok(LineResult::Event(event)) = parse_line(trimmed, &mut state) {
+        let parsed = parse_line(trimmed, &mut state);
+        if reroute.is_some()
+            && (matches!(parsed, Err(_) | Ok(LineResult::Warning(..)))
+                || state.model_provider.as_deref() != reroute)
+        {
+            return Ok(false);
+        }
+        if let Ok(LineResult::Event(event)) = parsed {
             if event.occurred_at_ms >= collection_epoch {
                 let stored = stored_events
                     .next()
                     .transpose()
                     .map_err(|error| format!("验证会话用量失败：{error}"))?;
-                if stored != Some((event.ordinal, event_id(&discovered.rollout_id, &event))) {
+                let Some((ordinal, id, route, speed)) = stored else {
                     return Ok(false);
+                };
+                if ordinal != event.ordinal || id != event_id(&discovered.rollout_id, &event) {
+                    return Ok(false);
+                }
+                if reroute.is_some() {
+                    match route.as_deref() {
+                        Some("openai") => original_routes.0 = true,
+                        Some("custom") => original_routes.1 = true,
+                        _ => return Ok(false),
+                    }
+                    if let Some(old) = speed {
+                        if old
+                            != (
+                                event.requested_tier,
+                                event.actual_tier,
+                                event.plan_type,
+                                event.free_review,
+                                event.quality == crate::usage_log::UsageQuality::Complete,
+                            )
+                        {
+                            return Ok(false);
+                        }
+                    }
                 }
             }
         }
@@ -2416,7 +3074,11 @@ fn committed_prefix_matches(
     };
     if state.rollout_id.as_deref() != Some(discovered.rollout_id.as_str())
         || state.model != cursor.last_model
-        || state.model_provider != cursor.last_model_provider
+        || (reroute.is_none() && state.model_provider != cursor.last_model_provider)
+        || (reroute.is_some()
+            && (original_routes != (true, true)
+                || state.last_cumulative_usage != cursor.last_cumulative_usage
+                || Some(&state.speed) != cursor.context.as_ref().map(|context| &context.speed)))
         || state.next_event_ordinal != cursor.next_event_ordinal
         || state.usage_boundary != expected_boundary
     {
@@ -2430,18 +3092,16 @@ fn committed_prefix_matches(
         .map_err(|error| format!("验证会话用量失败：{error}"))
 }
 
-fn rollout_state(path: &Path, boundary_marker_required: bool) -> Result<ParserState, String> {
+fn rollout_state(path: &Path, length: u64, mut state: ParserState) -> Result<ParserState, String> {
     let file = File::open(path).map_err(|error| format!("无法打开会话文件：{error}"))?;
-    let mut reader = BufReader::new(file);
-    let mut state = ParserState {
-        usage_boundary: UsageBoundaryState::AwaitingSubagentTaskStart,
-        boundary_marker_required,
-        ..ParserState::default()
-    };
+    let mut reader = BufReader::new(file.take(length));
     loop {
         let line = read_bounded_line(&mut reader, MAX_RECORD_LINE_BYTES, |_| {})
             .map_err(|error| format!("读取子任务边界失败：{error}"))?;
-        if line.bytes_read == 0 {
+        if !line.complete {
+            if reader.get_ref().limit() != 0 {
+                return Err("重读会话上下文时文件被截短，下次扫描将重试。".into());
+            }
             return Ok(state);
         }
         if line.truncated {
@@ -2575,7 +3235,7 @@ fn load_cursor(connection: &Connection, rollout_id: &str) -> Result<Option<Store
                         .map(|value| serde_json::from_str(&value).map_err(|error|
                             rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error))))
                         .transpose()?.flatten(),
-                    speed: row.get::<_, Option<String>>(12)?
+                    context: row.get::<_, Option<String>>(12)?
                         .map(|value| serde_json::from_str(&value).map_err(|error|
                             rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(error))))
                         .transpose()?,
@@ -2591,21 +3251,28 @@ fn unchanged_cursor_matches(
     path: &Path,
     file_length: u64,
     modified_at_ms: Option<i64>,
+    pending_accounts: &BTreeSet<String>,
 ) -> Result<bool, String> {
     let file_length = i64::try_from(file_length).map_err(|_| "会话文件大小超过数据库范围。")?;
     connection
         .query_row(
-            "SELECT 1 FROM usage_cursors
+            "SELECT rollout_id FROM usage_cursors
              WHERE last_path = ?1
                AND file_length = ?2
                AND file_modified_at_ms IS ?3
                AND prefix_sha256 IS NOT NULL
+               AND (json_type(speed_state,'$.reply')='object' OR NOT EXISTS (
+                     SELECT 1 FROM usage_events e WHERE e.rollout_id=usage_cursors.rollout_id
+                     AND e.output_tokens>e.reasoning_output_tokens))
                AND (speed_state IS NOT NULL OR NOT EXISTS (
                      SELECT 1 FROM usage_events e JOIN subscription_usage s USING (event_id)
                      WHERE e.rollout_id=usage_cursors.rollout_id))
              LIMIT 1",
             params![path.display().to_string(), file_length, modified_at_ms],
-            |_| Ok(true),
+            |row| {
+                Ok(pending_accounts.is_empty()
+                    || !pending_accounts.contains(&row.get::<_, String>(0)?))
+            },
         )
         .optional()
         .map(|value| value.unwrap_or(false))
@@ -2830,16 +3497,18 @@ fn microusd_to_usd(value: Option<i64>) -> Option<String> {
     Some(format!("{whole}.{fraction}"))
 }
 
+fn activation_at(activations: &[ActivationSnapshot], time: i64) -> Option<&ActivationSnapshot> {
+    let index = activations.partition_point(|activation| activation.effective_at_ms <= time);
+    index
+        .checked_sub(1)
+        .and_then(|index| activations.get(index))
+}
+
 fn resolve_activation(
     activations: &[ActivationSnapshot],
     event: &ParsedUsageEvent,
 ) -> ActivationResolution {
-    let index = activations
-        .partition_point(|activation| activation.effective_at_ms <= event.occurred_at_ms);
-    let Some(activation) = index
-        .checked_sub(1)
-        .and_then(|index| activations.get(index))
-    else {
+    let Some(activation) = activation_at(activations, event.occurred_at_ms) else {
         return ActivationResolution::Missing;
     };
     // The confirmed activation timeline is the authoritative account source.
@@ -2867,12 +3536,54 @@ fn source_only_attribution(event: &ParsedUsageEvent) -> AttributionOutcome {
     }
 }
 
+fn combined_source(
+    history: &[ActivationSnapshot],
+    event: &ParsedUsageEvent,
+    login: &ActivationSnapshot,
+) -> Option<UsageSourceKind> {
+    let start = event.combined_since_ms?;
+    if start == 0 {
+        return Some(UsageSourceKind::Unattributed);
+    }
+    if start >= login.effective_at_ms {
+        return None;
+    }
+    // A rename can add a history row without changing the login. Check every
+    // activation in the interval so A → B → A still counts as a switch.
+    let Some(first) = history
+        .partition_point(|a| a.effective_at_ms <= start)
+        .checked_sub(1)
+    else {
+        return Some(UsageSourceKind::Unattributed);
+    };
+    let mut changed = false;
+    for active in history[first..]
+        .iter()
+        .take_while(|a| a.effective_at_ms <= event.occurred_at_ms)
+    {
+        if active.source_kind != login.source_kind {
+            // An API login at the end cannot exclude earlier official usage.
+            return Some(UsageSourceKind::Unattributed);
+        }
+        changed |= active.account_id != login.account_id
+            || active.provider_id != login.provider_id
+            || active.auth_source != login.auth_source
+            || active.model_provider != login.model_provider;
+    }
+    changed.then_some(login.source_kind)
+}
+
 fn resolve_attribution(
     activations: &[ActivationSnapshot],
     event: &ParsedUsageEvent,
 ) -> AttributionOutcome {
     match resolve_activation(activations, event) {
-        ActivationResolution::Matched(activation) => AttributionOutcome::Confirmed(activation),
+        ActivationResolution::Matched(activation) => {
+            combined_source(activations, event, &activation).map_or(
+                AttributionOutcome::Confirmed(activation),
+                AttributionOutcome::Combined,
+            )
+        }
         ActivationResolution::Missing => source_only_attribution(event),
     }
 }
@@ -2940,12 +3651,62 @@ fn billing_mode_text(value: BillingMode) -> &'static str {
     }
 }
 
+fn unpriced_rule_version(rule_id: Option<&str>, rules: &[PricingRuleRecord]) -> Option<i64> {
+    rule_id
+        .and_then(|id| rules.iter().find(|rule| rule.id == id))
+        .map(|rule| rule.version)
+}
+
+fn event_cost_status(usage_quality: &str, price: Option<&PricingOutcome>) -> &'static str {
+    match price {
+        None => "unattributed",
+        Some(_) if usage_quality != "complete" => "partial",
+        Some(PricingOutcome::Estimated { .. }) => "estimated",
+        Some(PricingOutcome::Subscription { .. }) => "subscription",
+        Some(PricingOutcome::Unpriced { .. }) => "unpriced",
+    }
+}
+
+fn record_output_sample(
+    connection: &Connection,
+    id: &str,
+    event: &ParsedUsageEvent,
+    collection_epoch: i64,
+) -> rusqlite::Result<()> {
+    let Some(reply) = event
+        .reply
+        .as_ref()
+        .filter(|r| r.started_ms >= collection_epoch)
+    else {
+        return Ok(());
+    };
+    let tier = subscription::speed(
+        event
+            .actual_tier
+            .as_deref()
+            .or(event.requested_tier.as_deref()),
+    );
+    connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO usage_output_samples(event_id,tier,confirmed,tokens,duration_ms)
+         SELECT event_id,?2,?3,?4,?5 FROM usage_events WHERE event_id=?1",
+        )?
+        .execute(params![
+            id,
+            tier,
+            event.actual_tier.is_some(),
+            reply.tokens.get(),
+            reply.duration_ms()
+        ])?;
+    Ok(())
+}
+
 fn insert_event(
     connection: &rusqlite::Connection,
     rollout_id: &str,
     event: &ParsedUsageEvent,
     context: UsageScanContext<'_>,
-    enrich_speed: bool,
+    enrich_only: bool,
 ) -> Result<bool, FileRefreshError> {
     let UsageScanContext {
         now_utc_ms: created_at_ms,
@@ -2956,13 +3717,49 @@ fn insert_event(
         ..
     } = context;
     let event_id = event_id(rollout_id, event);
+    let attribution = resolve_attribution(activations, event);
+    let sync_subscription = || -> rusqlite::Result<()> {
+        record_output_sample(connection, &event_id, event, context.collection_epoch)?;
+        match &attribution {
+            AttributionOutcome::Confirmed(login)
+                if subscription::official_login(login)
+                    && subscription::compatible_provider(event.model_provider.as_deref()) =>
+            {
+                subscription::record(connection, &event_id, login, event, subscription_catalogs)?;
+            }
+            _ if enrich_only => {
+                // A migrated placeholder must not outlive contrary log evidence.
+                connection.execute(
+                    "DELETE FROM subscription_usage WHERE event_id=?1",
+                    [&event_id],
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    if enrich_only {
+        if let AttributionOutcome::Combined(source) = &attribution {
+            // Detach only the exact, verified event. Replaying a prefix must
+            // neither resurrect pruned tokens nor reprice its other rows.
+            connection.execute(
+                "UPDATE usage_events SET account_id=NULL, provider_id=NULL, source_kind=?3,
+                source_name=?2, cost_status='unattributed', estimated_cost_microusd=NULL,
+                pricing_rule_id=NULL, pricing_rule_version=NULL, pricing_rule_name=NULL
+                WHERE event_id=?1 AND source_kind IN ('official','provider')",
+                params![event_id, UNCONFIRMED_DELTA, source_kind_text(*source)],
+            )?;
+        }
+        // record uses INSERT ... SELECT from the original event and login.
+        sync_subscription()?;
+        return Ok(false);
+    }
     let usage_quality = match (event.quality, event.model_provider.is_none()) {
         (crate::usage_log::UsageQuality::Complete, true) => "compatible_fallback",
         (crate::usage_log::UsageQuality::Complete, false) => "complete",
         (crate::usage_log::UsageQuality::Partial, _) => "partial",
         (crate::usage_log::UsageQuality::CompatibleFallback, _) => "compatible_fallback",
     };
-    let attribution = resolve_attribution(activations, event);
     let (source_kind, provider_id, account_id, source_name, pricing) = match &attribution {
         AttributionOutcome::Confirmed(value) => {
             let provider_id = value.provider_id.as_deref();
@@ -3010,57 +3807,46 @@ fn insert_event(
                 )
             }),
         ),
+        AttributionOutcome::Combined(source) => (
+            source_kind_text(*source),
+            None,
+            None,
+            UNCONFIRMED_DELTA,
+            None,
+        ),
         AttributionOutcome::Unknown => ("unattributed", None, None, "未归属", None),
     };
-    let (
-        pricing_rule_id,
-        pricing_rule_version,
-        pricing_rule_name,
-        estimated_cost,
-        mut cost_status,
-    ): (Option<String>, Option<i64>, Option<String>, Option<i64>, &str) = match pricing {
-            Some(PricingOutcome::Estimated {
-                cost_microusd,
-                rule_id,
-                version,
-            }) => (
-                Some(rule_id.clone()),
-                Some(version),
-                pricing_rule_label(Some(&rule_id), pricing_rules),
-                Some(cost_microusd),
-                "estimated",
-            ),
-            Some(PricingOutcome::Subscription { rule_id, version }) => (
-                Some(rule_id.clone()),
-                Some(version),
-                pricing_rule_label(Some(&rule_id), pricing_rules),
-                None,
-                "subscription",
-            ),
-            Some(PricingOutcome::Unpriced { rule_id, .. }) => (
-                rule_id.clone(),
-                rule_id
-                    .as_deref()
-                    .and_then(|id| pricing_rules.iter().find(|rule| rule.id == id))
-                    .map(|rule| rule.version),
-                pricing_rule_label(rule_id.as_deref(), pricing_rules),
-                None,
-                "unpriced",
-            ),
-            None => (None, None, None, None, "unattributed"),
-        };
-    if matches!(
-        attribution,
-        AttributionOutcome::Unknown
-            | AttributionOutcome::SourceOnly {
-                allows_pricing: false,
-                ..
-            }
-    ) {
-        cost_status = "unattributed";
-    } else if !matches!(event.quality, crate::usage_log::UsageQuality::Complete) {
-        cost_status = "partial";
-    }
+    let cost_status = event_cost_status(usage_quality, pricing.as_ref());
+    let (pricing_rule_id, pricing_rule_version, pricing_rule_name, estimated_cost): (
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+    ) = match pricing {
+        Some(PricingOutcome::Estimated {
+            cost_microusd,
+            rule_id,
+            version,
+        }) => (
+            Some(rule_id.clone()),
+            Some(version),
+            pricing_rule_label(Some(&rule_id), pricing_rules),
+            Some(cost_microusd),
+        ),
+        Some(PricingOutcome::Subscription { rule_id, version }) => (
+            Some(rule_id.clone()),
+            Some(version),
+            pricing_rule_label(Some(&rule_id), pricing_rules),
+            None,
+        ),
+        Some(PricingOutcome::Unpriced { rule_id, .. }) => (
+            rule_id.clone(),
+            unpriced_rule_version(rule_id.as_deref(), pricing_rules),
+            pricing_rule_label(rule_id.as_deref(), pricing_rules),
+            None,
+        ),
+        None => (None, None, None, None),
+    };
     let affected = connection.execute(
         "INSERT OR IGNORE INTO usage_events(
                 event_id, rollout_id, event_ordinal, occurred_at_ms, model,
@@ -3098,26 +3884,8 @@ fn insert_event(
             created_at_ms,
         ],
     )?;
-    if affected > 0 || enrich_speed {
-        match &attribution {
-            AttributionOutcome::Confirmed(login)
-                if subscription::official_login(login)
-                    && subscription::compatible_provider(event.model_provider.as_deref())
-                    && event
-                        .combined_since_ms
-                        .is_none_or(|start| start >= login.effective_at_ms) =>
-            {
-                subscription::record(connection, &event_id, login, event, subscription_catalogs)?;
-            }
-            _ if enrich_speed && affected == 0 => {
-                // A migrated placeholder must not outlive contrary log evidence.
-                connection.execute(
-                    "DELETE FROM subscription_usage WHERE event_id=?1",
-                    [&event_id],
-                )?;
-            }
-            _ => {}
-        }
+    if affected > 0 {
+        sync_subscription()?;
     }
     Ok(affected > 0)
 }
@@ -3370,9 +4138,7 @@ fn query_aggregates(
              COALESCE({canonical_account_expr}, 'unattributed'))"
         ),
     };
-    let sql = format!(
-        r#"
-WITH identity_map AS (
+    let identity_map = r#"WITH identity_map AS (
   SELECT source_kind, provider_id, local_account_id, canonical_account_id
   FROM (
     SELECT source_kind, provider_id, local_account_id, canonical_account_id,
@@ -3383,7 +4149,19 @@ WITH identity_map AS (
     FROM account_identity_aliases
   )
   WHERE identity_rank = 1
-),
+)"#;
+    let scope = r#"LEFT JOIN identity_map
+    ON identity_map.source_kind = usage_events.source_kind
+   AND identity_map.provider_id = CASE
+     WHEN usage_events.source_kind = 'official' THEN '__official__'
+     WHEN TRIM(COALESCE(usage_events.provider_id, '')) = '' THEN '__missing_provider__'
+     ELSE TRIM(usage_events.provider_id)
+   END
+   AND identity_map.local_account_id = usage_events.account_id
+  WHERE usage_events.occurred_at_ms >= ?1
+    AND usage_events.occurred_at_ms < ?2"#;
+    let sql = format!(
+        r#"{identity_map},
 ranked AS (
   SELECT
     usage_events.*,
@@ -3394,16 +4172,7 @@ ranked AS (
       ORDER BY usage_events.occurred_at_ms, usage_events.event_ordinal
     ) AS first_rn
   FROM usage_events
-  LEFT JOIN identity_map
-    ON identity_map.source_kind = usage_events.source_kind
-   AND identity_map.provider_id = CASE
-     WHEN usage_events.source_kind = 'official' THEN '__official__'
-     WHEN TRIM(COALESCE(usage_events.provider_id, '')) = '' THEN '__missing_provider__'
-     ELSE TRIM(usage_events.provider_id)
-   END
-   AND identity_map.local_account_id = usage_events.account_id
-  WHERE usage_events.occurred_at_ms >= ?1
-    AND usage_events.occurred_at_ms < ?2
+  {scope}
 )
 SELECT
   grp_key,
@@ -3429,7 +4198,9 @@ SELECT
   MAX(CASE WHEN first_rn = 1 THEN canonical_account_id END) AS first_account_id,
   MAX(CASE WHEN first_rn = 1 THEN source_name END) AS first_source_name,
   MAX(CASE WHEN first_rn = 1 THEN pricing_rule_name END) AS first_pricing_rule_name,
-  MAX(CASE WHEN cost_status = 'estimated' THEN 1 ELSE 0 END) AS has_estimated,
+  MAX(CASE WHEN cost_status = 'estimated'
+                OR (cost_status = 'partial' AND estimated_cost_microusd IS NOT NULL)
+           THEN 1 ELSE 0 END) AS has_estimated,
   MAX(CASE WHEN cost_status = 'subscription' THEN 1 ELSE 0 END) AS has_subscription,
   MAX(CASE WHEN cost_status = 'unpriced' THEN 1 ELSE 0 END) AS has_unpriced,
   MAX(CASE WHEN cost_status = 'partial' THEN 1 ELSE 0 END) AS has_partial,
@@ -3504,6 +4275,7 @@ GROUP BY grp_key"#,
         let multi_source = row.has_source_delta;
         let aggregate = UsageAggregate {
             key: row.key.clone(),
+            output_speeds: Vec::new(),
             model: if group_by == UsageGroupBy::Model {
                 row.first_model.clone()
             } else {
@@ -3556,6 +4328,36 @@ GROUP BY grp_key"#,
             .saturating_add(row.unattributed_tokens);
         aggregates.insert(aggregate.key.clone(), aggregate);
     }
+    // Only timed messages enter this denominator. Reuse the same time and
+    // identity filters as the ledger, including merged account aliases.
+    if !aggregates.is_empty() {
+        let sql = format!(
+            "{identity_map}
+             SELECT {key_expr} AS grp_key, s.tier, SUM(s.tokens), SUM(s.duration_ms),
+                    COUNT(*), SUM(s.confirmed)
+             FROM usage_output_samples s JOIN usage_events USING(event_id)
+             {scope}
+             GROUP BY grp_key, s.tier
+             ORDER BY grp_key, CASE s.tier WHEN 'standard' THEN 0 WHEN 'fast' THEN 1
+               WHEN 'ultrafast' THEN 2 WHEN 'unknown' THEN 4 ELSE 3 END, s.tier"
+        );
+        let mut statement = connection.prepare(&sql).map_err(anyhow::Error::from)?;
+        let mut rows = statement
+            .query(params![start_ms, end_ms])
+            .map_err(anyhow::Error::from)?;
+        while let Some(row) = rows.next().map_err(anyhow::Error::from)? {
+            let key: String = row.get(0).map_err(anyhow::Error::from)?;
+            if let Some(group) = aggregates.get_mut(&key) {
+                group.output_speeds.push(OutputSpeed {
+                    tier: row.get(1).map_err(anyhow::Error::from)?,
+                    tokens: row.get(2).map_err(anyhow::Error::from)?,
+                    duration_ms: row.get(3).map_err(anyhow::Error::from)?,
+                    samples: row.get(4).map_err(anyhow::Error::from)?,
+                    confirmed: row.get(5).map_err(anyhow::Error::from)?,
+                });
+            }
+        }
+    }
     Ok((aggregates, totals))
 }
 
@@ -3581,6 +4383,22 @@ fn query_models(
         .map_err(|error| AppError::Internal(format!("读取用量模型列表失败：{error}")))
 }
 
+// A local date is not necessarily 24 hours long. At a midnight gap use the
+// first valid local minute. An entirely skipped date has no bucket.
+fn daily_bucket_starts(
+    first: chrono::NaiveDate,
+    last: chrono::NaiveDate,
+    resolve: impl Fn(chrono::NaiveDateTime) -> Option<i64>,
+) -> Vec<i64> {
+    first
+        .iter_days()
+        .take_while(|day| *day <= last)
+        .filter_map(|day| {
+            (0..1440).find_map(|minute| resolve(day.and_hms_opt(minute / 60, minute % 60, 0)?))
+        })
+        .collect()
+}
+
 /// 先把范围内的本机自然日/小时桶边界在 Rust 里枚举出来（桶数量远小于事件数），
 /// 再让 SQLite 按桶聚合，避免把范围内全部事件载入 Rust；口径与逐事件累加一致。
 fn query_trend_points(
@@ -3589,37 +4407,33 @@ fn query_trend_points(
     end_ms: i64,
     hourly: bool,
 ) -> Result<BTreeMap<i64, UsageTrendPoint>, AppError> {
-    let step_ms = if hourly {
-        60 * 60 * 1000
-    } else {
-        24 * 60 * 60 * 1000
-    };
-    let Some(mut current) = (if hourly {
-        local_hour_start_ms(start_ms)
-    } else {
-        local_day_start_ms(start_ms)
-    }) else {
+    if start_ms >= end_ms {
         return Ok(BTreeMap::new());
-    };
-    let mut bucket_starts = BTreeSet::<i64>::new();
-    while current < end_ms {
-        bucket_starts.insert(current);
-        let next_instant = current.saturating_add(step_ms);
-        if next_instant <= current {
-            break;
-        }
-        let next = if hourly {
-            local_hour_start_ms(next_instant)
-        } else {
-            local_day_start_ms(next_instant)
-        };
-        let Some(next) = next else { break };
-        if next <= current {
-            break;
-        }
-        current = next;
     }
-    if bucket_starts.is_empty() {
+    let buckets = if hourly {
+        std::iter::successors(local_hour_start_ms(start_ms), |&current| {
+            local_hour_start_ms(current.checked_add(3_600_000)?).filter(|&next| next > current)
+        })
+        .take_while(|&current| current < end_ms)
+        .collect()
+    } else {
+        let local_date = |ms| {
+            Local
+                .timestamp_millis_opt(ms)
+                .single()
+                .map(|t| t.date_naive())
+        };
+        let (Some(first), Some(last)) = (local_date(start_ms), local_date(end_ms - 1)) else {
+            return Ok(BTreeMap::new());
+        };
+        daily_bucket_starts(first, last, |time| {
+            Local
+                .from_local_datetime(&time)
+                .earliest()
+                .map(|t| t.timestamp_millis())
+        })
+    };
+    if buckets.is_empty() {
         return Ok(BTreeMap::new());
     }
 
@@ -3628,7 +4442,6 @@ fn query_trend_points(
 ",
     );
     let mut values = Vec::<rusqlite::types::Value>::new();
-    let buckets: Vec<i64> = bucket_starts.into_iter().collect();
     for (index, bucket) in buckets.iter().enumerate() {
         let bucket_end = buckets.get(index + 1).copied().unwrap_or(end_ms);
         let start_param = index * 2 + 1;
@@ -4049,6 +4862,795 @@ mod tests {
     }
 
     #[test]
+    fn persistent_warning_blocks_only_affected_account_windows_when_proven() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000_i64;
+        let reset = now / 1000 + 3600;
+        let epoch = now - 604_800_000;
+        ledger
+            .record_activation(ActivationRecord {
+                effective_at_ms: epoch,
+                source_kind: UsageSourceKind::Official,
+                provider_id: None,
+                account_id: Some("local-a".into()),
+                model_provider: Some("openai".into()),
+                display_name_snapshot: "A".into(),
+                auth_source: Some("openai_oauth".into()),
+            })
+            .unwrap();
+        // A malformed line before the collection epoch was never a scan warning.
+        let original = format!("{}{}invalid\n", rollout_prefix(), rollout_event());
+        let path = write_rollout(&home, &original);
+        ledger.refresh(&home, epoch).unwrap();
+        ledger
+            .sync_official_account_identities(&[
+                ("local-a".into(), "canonical-a".into()),
+                ("local-b".into(), "canonical-b".into()),
+            ])
+            .unwrap();
+        insert_estimate_event(&ledger, 1, now - 1000, "local-a", "estimated", Some(10));
+        insert_estimate_event(&ledger, 2, now - 1000, "local-b", "estimated", Some(20));
+        let bad = serde_json::json!({"type":"token_count","timestamp":now - 25_000_000,
+            "payload":{"info":{}}});
+        fs::write(&path, format!("{original}{bad}\n")).unwrap();
+        let estimate = |account: &str| {
+            ledger
+                .estimate_account_quota(
+                    account,
+                    &[(18_000, reset, 25.0), (604_800, reset, 50.0)],
+                    now,
+                )
+                .unwrap()
+        };
+        assert_eq!(ledger.refresh(&home, now).unwrap().warnings.len(), 1);
+        // The legacy ledger only stored the text of the last refresh.
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "DELETE FROM usage_metadata WHERE key=?1",
+                [super::SCAN_GAPS],
+            )
+            .unwrap();
+        // Check the same one-off repair together with v9 speed enrichment.
+        for (scan, opened) in [(now, 1), (now + 1, 0), (now + 2, 1), (now + 3, 0)] {
+            if scan == now + 2 {
+                let db = ledger.open_connection().unwrap();
+                db.execute("UPDATE usage_cursors SET speed_state=NULL", [])
+                    .unwrap();
+                db.execute("UPDATE usage_metadata SET value=json_remove(value, '$.\"rollout-ledger\".scoped', '$.\"rollout-ledger\".scope_checked') WHERE key=?1", [super::SCAN_GAPS]).unwrap();
+            }
+            let result = ledger.refresh(&home, scan).unwrap();
+            assert_eq!(
+                (
+                    result.files_opened,
+                    result.events_added,
+                    result.warnings.len()
+                ),
+                (opened, 0, 1)
+            );
+            let a = estimate("canonical-a");
+            assert!(a[0].estimate.is_some(), "{:?}", a[0]);
+            assert!(a[1].estimate.is_none());
+            assert!(estimate("canonical-b").iter().all(|r| r.estimate.is_some()));
+        }
+        ledger
+            .record_activation(ActivationRecord {
+                effective_at_ms: now - 26_000_000,
+                source_kind: UsageSourceKind::Provider,
+                provider_id: Some("provider".into()),
+                account_id: None,
+                model_provider: Some("custom".into()),
+                display_name_snapshot: "Provider".into(),
+                auth_source: None,
+            })
+            .unwrap();
+        assert!(estimate("canonical-a").iter().all(|r| r.estimate.is_some()));
+        fs::write(path, format!("{original}{bad}\ninvalid\n")).unwrap();
+        assert_eq!(ledger.refresh(&home, now + 4).unwrap().warnings.len(), 2);
+        assert!(estimate("canonical-b").iter().all(|r| r.estimate.is_none()));
+    }
+
+    #[test]
+    fn warning_display_limit_does_not_erase_account_or_window_evidence() {
+        use std::io::Write;
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000_i64;
+        let reset = now / 1000 + 3600;
+        let epoch = now - 604_800_000;
+        ledger
+            .record_activation(ActivationRecord {
+                effective_at_ms: epoch,
+                source_kind: UsageSourceKind::Official,
+                provider_id: None,
+                account_id: Some("local-a".into()),
+                model_provider: Some("openai".into()),
+                display_name_snapshot: "A".into(),
+                auth_source: Some("openai_oauth".into()),
+            })
+            .unwrap();
+        ledger.refresh(&home, epoch).unwrap();
+        ledger
+            .sync_official_account_identities(&[
+                ("local-a".into(), "canonical-a".into()),
+                ("local-b".into(), "canonical-b".into()),
+            ])
+            .unwrap();
+        insert_estimate_event(&ledger, 1, now - 1000, "local-a", "estimated", Some(10));
+        insert_estimate_event(&ledger, 2, now - 1000, "local-b", "estimated", Some(20));
+        let path = write_rollout(&home, rollout_prefix());
+        let append = |count: usize, time: i64| {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for i in 0..count {
+                writeln!(f, "{}", serde_json::json!({"type":"token_count","timestamp":time + i as i64,"payload":{"info":{}}})).unwrap();
+            }
+        };
+        let estimate = |account| {
+            ledger
+                .estimate_account_quota(
+                    account,
+                    &[(18_000, reset, 25.0), (604_800, reset, 50.0)],
+                    now,
+                )
+                .unwrap()
+        };
+        append(60, now - 25_000_000);
+        assert_eq!(ledger.refresh(&home, now).unwrap().warnings.len(), 60);
+        append(50, now - 24_000_000);
+        for scan in [now + 1, now + 2] {
+            let result = ledger.refresh(&home, scan).unwrap();
+            assert_eq!(result.warnings.len(), 100);
+            assert!(result.warnings[99].message.contains("11 条"));
+            assert!(estimate("canonical-a")[0].success);
+            assert!(!estimate("canonical-a")[1].success);
+            assert!(estimate("canonical-b").iter().all(|w| w.success));
+        }
+        // Simulate the old 100-item truncated ledger. Its log still contains
+        // the original event times, so repair the evidence once on upgrade.
+        let old = serde_json::json!({"rollout-ledger":{
+            "seen_at_ms":now, "warnings":ledger.refresh(&home, now+2).unwrap().warnings,
+            "pending_boundary":null
+        }});
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "UPDATE usage_metadata SET value=?1 WHERE key=?2",
+                [old.to_string(), super::SCAN_GAPS.to_owned()],
+            )
+            .unwrap();
+        let restored = ledger.refresh(&home, now + 2).unwrap();
+        assert_eq!((restored.files_opened, restored.warnings.len()), (1, 100));
+        assert!(restored.warnings[99].message.contains("11 条"));
+        assert!(estimate("canonical-b").iter().all(|w| w.success));
+        assert_eq!(ledger.refresh(&home, now + 2).unwrap().files_opened, 0);
+        append(1, now - 5000);
+        let result = ledger.refresh(&home, now + 3).unwrap();
+        assert!(result.warnings[99].message.contains("12 条"));
+        assert!(!estimate("canonical-a")[0].success);
+        assert!(estimate("canonical-b")[0].success);
+        ledger
+            .record_activation(ActivationRecord {
+                effective_at_ms: now - 20_000_000,
+                source_kind: UsageSourceKind::Official,
+                provider_id: None,
+                account_id: Some("local-b".into()),
+                model_provider: Some("openai".into()),
+                display_name_snapshot: "B".into(),
+                auth_source: Some("openai_oauth".into()),
+            })
+            .unwrap();
+        assert!(estimate("canonical-a")[0].success);
+        assert!(!estimate("canonical-b")[0].success);
+        // Both omitted bursts are A's. A brief activation of B between
+        // them must not make B's otherwise complete weekly data unusable.
+        ledger
+            .record_activation(ActivationRecord {
+                effective_at_ms: now - 10_000,
+                source_kind: UsageSourceKind::Official,
+                provider_id: None,
+                account_id: Some("local-a".into()),
+                model_provider: Some("openai".into()),
+                display_name_snapshot: "A".into(),
+                auth_source: Some("openai_oauth".into()),
+            })
+            .unwrap();
+        assert!(estimate("canonical-b").iter().all(|w| w.success));
+        assert!(!estimate("canonical-a")[0].success);
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            "invalid"
+        )
+        .unwrap();
+        ledger.refresh(&home, now + 4).unwrap();
+        assert!(!estimate("canonical-a")[0].success);
+        assert!(!estimate("canonical-b")[0].success);
+    }
+
+    #[test]
+    fn old_duplicate_paths_are_verified_once_even_on_an_unchanged_scan() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000;
+        ledger.refresh(&home, now).unwrap();
+        let path = write_rollout(&home, rollout_prefix());
+        let old_path = path.with_file_name("old.jsonl");
+        fs::write(
+            &old_path,
+            format!(
+                "{}invalid\npartial",
+                rollout_prefix().replace("rollout-ledger", "old")
+            ),
+        )
+        .unwrap();
+        ledger.refresh(&home, now + 1).unwrap();
+        fs::remove_file(old_path).unwrap();
+        let db = ledger.open_connection().unwrap();
+        // Reuse the exact path persisted by directory traversal, including
+        // the platform's separators, to reproduce a pre-upgrade duplicate.
+        assert_eq!(
+            db.execute(
+                "UPDATE usage_cursors SET last_path=(SELECT last_path FROM usage_cursors
+                 WHERE rollout_id='rollout-ledger') WHERE rollout_id='old'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        db.execute(
+            "DELETE FROM usage_metadata WHERE key=?1",
+            [super::CURSOR_RECHECKS],
+        )
+        .unwrap();
+        let offline = path.with_extension("offline");
+        fs::rename(&path, &offline).unwrap();
+        for scan in [now + 2, now + 3] {
+            let pending = ledger.refresh(&home, scan).unwrap();
+            assert_eq!((pending.partial_lines, pending.files_opened), (1, 0));
+            assert_ne!(
+                super::read_metadata(&db, super::CURSOR_RECHECKS)
+                    .unwrap()
+                    .as_deref(),
+                Some("[]")
+            );
+        }
+        fs::rename(offline, path).unwrap();
+        let refresh = ledger.refresh(&home, now + 4).unwrap();
+        assert_eq!((refresh.partial_lines, refresh.files_opened), (0, 1));
+        assert!(refresh.warnings.is_empty());
+        assert_eq!(
+            super::read_metadata(&db, super::CURSOR_RECHECKS)
+                .unwrap()
+                .as_deref(),
+            Some("[]")
+        );
+        assert_eq!(ledger.refresh(&home, now + 5).unwrap().files_opened, 0);
+    }
+
+    #[test]
+    fn speed_upgrade_ignores_pre_collection_errors_even_at_the_legacy_warning_limit() {
+        for count in [0, 1, 100, 110] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_785_578_400_000_i64;
+            let mut text = format!("{}broken before collection\n", rollout_prefix());
+            let path = write_rollout(&home, &text);
+            ledger.refresh(&home, now).unwrap();
+            for i in 0..count {
+                text.push_str(&format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type":"token_count","timestamp":now+i+1,"payload":{"info":{}}
+                    })
+                ));
+            }
+            fs::write(&path, &text).unwrap();
+            let first = ledger.refresh(&home, now + 1000).unwrap();
+            assert_eq!(first.warnings.len(), count.min(100) as usize);
+            let db = ledger.open_connection().unwrap();
+            let old = if count == 0 {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"rollout-ledger":{
+                    "seen_at_ms":now+1000,"warnings":first.warnings,"pending_boundary":null
+                }})
+            };
+            db.execute(
+                "UPDATE usage_metadata SET value=?1 WHERE key=?2",
+                params![old.to_string(), super::SCAN_GAPS],
+            )
+            .unwrap();
+            db.execute("UPDATE usage_cursors SET speed_state=NULL", [])
+                .unwrap();
+            fs::write(&path, format!("{text}{}", rollout_event_later())).unwrap();
+            let next = ledger.refresh(&home, now + 3000).unwrap();
+            assert_eq!(next.events_added, 1);
+            assert_eq!(
+                next.warnings.len(),
+                first.warnings.len(),
+                "old count {count}"
+            );
+            assert!(
+                super::scoped_warning_times(&db, "other", next.warnings.len())
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(ledger.refresh(&home, now + 4000).unwrap().files_opened, 0);
+            fs::write(
+                &path,
+                format!("{text}{}new invalid line\n", rollout_event_later()),
+            )
+            .unwrap();
+            let latest = ledger.refresh(&home, now + 5000).unwrap();
+            assert!(
+                super::scoped_warning_times(&db, "other", latest.warnings.len())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_unscoped_warning_replays_once_without_repricing_or_losing_new_bytes() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_785_578_401_000_i64;
+        ledger.refresh(&home, now - 1000).unwrap();
+        let text = format!("{}{}invalid\n", rollout_prefix(), rollout_event());
+        let path = write_rollout(&home, &text);
+        let first = ledger.refresh(&home, now).unwrap();
+        assert_eq!(first.events_added, 1);
+        let legacy = serde_json::json!({"rollout-ledger":{
+            "seen_at_ms": now, "warnings": first.warnings, "pending_boundary": null
+        }});
+        let db = ledger.open_connection().unwrap();
+        db.execute(
+            "UPDATE usage_metadata SET value=?1 WHERE key=?2",
+            params![legacy.to_string(), super::SCAN_GAPS],
+        )
+        .unwrap();
+        db.execute("UPDATE usage_events SET estimated_cost_microusd=12345", [])
+            .unwrap();
+        let offline = ledger
+            .refresh(&temp.path().join("offline"), now + 1)
+            .unwrap();
+        assert_eq!((offline.files_opened, offline.warnings.len()), (0, 1));
+        fs::write(path, format!("{text}{}", rollout_event_later())).unwrap();
+        let result = ledger.refresh(&home, now + 1000).unwrap();
+        assert_eq!(
+            (
+                result.files_opened,
+                result.events_added,
+                result.warnings.len()
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT estimated_cost_microusd FROM usage_events WHERE event_ordinal=0",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            12345
+        );
+        let unchanged = ledger.refresh(&home, now + 2000).unwrap();
+        assert_eq!((unchanged.files_opened, unchanged.warnings.len()), (0, 1));
+    }
+
+    #[test]
+    fn warning_replay_does_not_resurrect_pruned_events_or_skip_new_bytes() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let start = 1_785_578_401_000_i64;
+        ledger.refresh(&home, start - 1000).unwrap();
+        let original = format!("{}{}invalid\n", rollout_prefix(), rollout_event());
+        let path = write_rollout(&home, &original);
+        assert_eq!(ledger.refresh(&home, start).unwrap().events_added, 1);
+        fs::write(
+            &path,
+            rollout_prefix().replace("rollout-ledger", "new-owner"),
+        )
+        .unwrap();
+        let later = start + 91 * 86_400_000;
+        assert_eq!(ledger.refresh(&home, later).unwrap().events_pruned, 1);
+        let new_event = rollout_event().replace("2026-08-01", "2026-10-31");
+        fs::write(
+            path.with_file_name("returned.jsonl"),
+            format!("{original}{new_event}"),
+        )
+        .unwrap();
+        let restored = ledger.refresh(&home, later + 1).unwrap();
+        assert_eq!((restored.events_added, restored.events_pruned), (1, 0));
+        assert_eq!(restored.warnings.len(), 1);
+        assert_eq!(ledger.refresh(&home, later + 2).unwrap().files_opened, 0);
+    }
+
+    #[test]
+    fn displaced_archive_respects_collection_cutoff_but_keeps_new_errors() {
+        for (returned, warnings) in [
+            ("invalid\n", 0),
+            ("invalid\nnew-error\n", 1),
+            ("changed\n", 1),
+        ] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_754_121_000_000_i64;
+            let path = write_rollout(&home, &format!("{}invalid\n", rollout_prefix()));
+            let first = ledger.refresh(&home, now - 604_800_000).unwrap();
+            assert!(first.warnings.is_empty());
+            ledger
+                .sync_official_account_identities(&[("local-a".into(), "canonical-a".into())])
+                .unwrap();
+            insert_estimate_event(&ledger, 1, now - 1000, "local-a", "estimated", Some(10));
+            let estimate = || {
+                ledger
+                    .estimate_account_quota(
+                        "canonical-a",
+                        &[(18_000, now / 1000 + 3600, 25.0)],
+                        now,
+                    )
+                    .unwrap()[0]
+                    .success
+            };
+            // Only B exists during the second scan. A has lost its old path
+            // before it appears in the archive on the third scan.
+            fs::write(
+                &path,
+                rollout_prefix().replace("rollout-ledger", "new-owner"),
+            )
+            .unwrap();
+            let second = ledger.refresh(&home, now - 500).unwrap();
+            assert!(second.warnings.is_empty());
+            assert!(estimate());
+            let archived = home.join("archived_sessions/rollout.jsonl");
+            fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            fs::write(&archived, format!("{}{returned}", rollout_prefix())).unwrap();
+            let third = ledger.refresh(&home, now).unwrap();
+            assert_eq!(third.warnings.len(), warnings, "{returned:?}");
+            assert_eq!(estimate(), warnings == 0, "{returned:?}");
+            assert_eq!(third.events_added, 0);
+            let repeated = ledger.refresh(&home, now + 1).unwrap();
+            assert_eq!(
+                (repeated.files_opened, repeated.warnings.len()),
+                (0, warnings)
+            );
+        }
+    }
+
+    #[test]
+    fn displaced_archive_restores_warnings_recorded_after_collection() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000_i64;
+        let original = format!("{}invalid\n", rollout_prefix());
+        let path = write_rollout(&home, &original);
+        ledger.refresh(&home, now).unwrap();
+        let appended = format!("{original}new-error\n");
+        fs::write(&path, &appended).unwrap();
+        assert_eq!(ledger.refresh(&home, now + 1).unwrap().warnings.len(), 1);
+        fs::write(
+            &path,
+            rollout_prefix().replace("rollout-ledger", "new-owner"),
+        )
+        .unwrap();
+        assert!(ledger.refresh(&home, now + 2).unwrap().warnings.is_empty());
+        let archived = home.join("archived_sessions/rollout.jsonl");
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        fs::write(&archived, appended).unwrap();
+        let restored = ledger.refresh(&home, now + 3).unwrap();
+        assert_eq!(restored.warnings.len(), 1);
+        assert!(
+            restored.warnings[0]
+                .path
+                .as_deref()
+                .unwrap()
+                .contains("archived_sessions")
+        );
+    }
+
+    #[test]
+    fn displaced_archive_replays_new_errors_without_legacy_cursor_cutoffs() {
+        for missing_speed in [true, false] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_754_121_000_000_i64;
+            let path = write_rollout(&home, rollout_prefix());
+            ledger.refresh(&home, now).unwrap();
+            let appended = format!("{}new-error\n", rollout_prefix());
+            fs::write(&path, &appended).unwrap();
+            assert_eq!(ledger.refresh(&home, now + 1).unwrap().warnings.len(), 1);
+            let db = ledger.open_connection().unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE usage_cursors SET speed_state=CASE WHEN ?1 THEN NULL
+                 ELSE json_remove(speed_state,'$.pre_collection_bytes') END
+                 WHERE rollout_id='rollout-ledger'",
+                    [missing_speed],
+                )
+                .unwrap(),
+                1
+            );
+            fs::write(
+                &path,
+                rollout_prefix().replace("rollout-ledger", "new-owner"),
+            )
+            .unwrap();
+            assert!(ledger.refresh(&home, now + 2).unwrap().warnings.is_empty());
+            let archived = home.join("archived_sessions/rollout.jsonl");
+            fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            fs::write(&archived, &appended).unwrap();
+            let restored = ledger.refresh(&home, now + 3).unwrap();
+            assert_eq!(restored.warnings.len(), 1, "missing_speed={missing_speed}");
+            assert_eq!(restored.events_added, 0);
+            let repeated = ledger.refresh(&home, now + 4).unwrap();
+            assert_eq!((repeated.warnings.len(), repeated.files_opened), (1, 0));
+        }
+    }
+
+    #[test]
+    fn displaced_archive_restores_pending_child_boundary_until_task_starts() {
+        use std::io::Write;
+        for preexisting in [false, true] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let start = 1_785_542_400_000;
+            if !preexisting {
+                ledger.refresh(&home, start).unwrap();
+            }
+            let content = format!("{}\n{}", subagent_metadata(), subagent_prefix_tail());
+            let path = write_rollout(&home, &content);
+            let first = ledger.refresh(&home, start + 1000).unwrap();
+            assert_eq!(first.warnings.len(), usize::from(!preexisting));
+            fs::write(
+                &path,
+                rollout_prefix().replace("rollout-ledger", "new-owner"),
+            )
+            .unwrap();
+            assert!(
+                ledger
+                    .refresh(&home, start + 2000)
+                    .unwrap()
+                    .warnings
+                    .is_empty()
+            );
+            let archived = home.join("archived_sessions/child.jsonl");
+            fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            fs::write(&archived, content).unwrap();
+            let restored = ledger.refresh(&home, start + 3000).unwrap();
+            assert_eq!(restored.warnings.len(), usize::from(!preexisting));
+            if !preexisting {
+                assert_eq!(
+                    restored.warnings[0].message,
+                    super::PENDING_BOUNDARY_WARNING
+                );
+            }
+            assert_eq!(restored.events_added, 0);
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&archived)
+                .unwrap()
+                .write_all(subagent_started_event().as_bytes())
+                .unwrap();
+            let started = ledger.refresh(&home, start + 4000).unwrap();
+            assert!(started.warnings.is_empty());
+            assert_eq!(started.events_added, 1);
+            let repeated = ledger.refresh(&home, start + 5000).unwrap();
+            assert_eq!((repeated.events_added, repeated.files_opened), (0, 0));
+            assert_eq!(query(&ledger).totals.tokens.total_tokens, 15);
+        }
+    }
+
+    #[test]
+    fn displaced_archive_keeps_cutoff_only_for_verified_route_edits() {
+        for changed in [false, true] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_754_121_000_000_i64;
+            // The record is valid JSON but lacks last_token_usage.
+            let original = format!(
+                "{}{}\n",
+                rollout_prefix(),
+                r#"{"type":"token_count","payload":{"info":{},"note":"abc"}}"#
+            );
+            let path = write_rollout(&home, &original);
+            assert!(ledger.refresh(&home, now).unwrap().warnings.is_empty());
+            fs::write(
+                &path,
+                rollout_prefix().replace("rollout-ledger", "new-owner"),
+            )
+            .unwrap();
+            assert!(ledger.refresh(&home, now + 1).unwrap().warnings.is_empty());
+            let archived = home.join("archived_sessions/rollout.jsonl");
+            fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            let mut repaired = original.replace("openai", "custom");
+            if changed {
+                repaired = repaired.replace("abc", "xyz");
+            }
+            fs::write(&archived, repaired).unwrap();
+            let restored = ledger.refresh(&home, now + 2).unwrap();
+            assert_eq!(restored.warnings.len(), usize::from(changed));
+            assert_eq!(restored.events_added, 0);
+        }
+    }
+
+    #[test]
+    fn event_equivalent_reroute_does_not_keep_byte_cutoff() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_785_542_400_000;
+        let initial = format!(
+            "{}{}\n",
+            rollout_prefix(),
+            r#"{"type":"response_item","payload":{"note":"abc"}}"#
+        );
+        let path = write_rollout(&home, &initial);
+        ledger.refresh(&home, now).unwrap();
+        let mixed = format!("{initial}{}{}", rollout_event(), provider_switch_event());
+        fs::write(&path, &mixed).unwrap();
+        let later = now + 172_800_000;
+        assert_eq!(ledger.refresh(&home, later).unwrap().events_added, 2);
+        // Both ordered events and speed evidence match, but arbitrary bytes
+        // changed as well. This proves usage identity only, not a byte offset.
+        let updated = mixed.replace("openai", "custom").replace("abc", "xyz");
+        fs::write(&path, format!("{updated}{{}}\n")).unwrap();
+        let result = ledger.refresh(&home, later + 1).unwrap();
+        assert_eq!(result.events_added, 0);
+        let cursor = super::load_cursor(&ledger.open_connection().unwrap(), "rollout-ledger")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.context.unwrap().pre_collection_bytes, None);
+    }
+
+    #[test]
+    fn displaced_archive_preserves_partial_cutoff_even_after_warning_retention() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000_i64;
+        let initial = format!("{}unfinished", rollout_prefix());
+        let path = write_rollout(&home, &initial);
+        ledger.refresh(&home, now).unwrap();
+        let completed = format!("{initial}-line\npost-collection-error\n");
+        fs::write(&path, &completed).unwrap();
+        assert_eq!(ledger.refresh(&home, now + 1).unwrap().warnings.len(), 1);
+        // A later successful append can leave a recent cursor even when the
+        // original warning has just aged out of the active warning index.
+        let later = now + super::USAGE_RETENTION_MS + 1000;
+        let updated = format!("{completed}{{}}\n");
+        fs::write(&path, &updated).unwrap();
+        assert!(ledger.refresh(&home, later).unwrap().warnings.is_empty());
+        fs::write(
+            &path,
+            rollout_prefix().replace("rollout-ledger", "new-owner"),
+        )
+        .unwrap();
+        assert!(
+            ledger
+                .refresh(&home, later + 1)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        let archived = home.join("archived_sessions/rollout.jsonl");
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        fs::write(&archived, format!("{updated}another-error\n")).unwrap();
+        let restored = ledger.refresh(&home, later + 2).unwrap();
+        assert_eq!(restored.warnings.len(), 2);
+        assert_eq!(restored.partial_lines, 0);
+    }
+
+    #[test]
+    fn displaced_rollout_keeps_its_prefix_check_when_moved_and_rewritten() {
+        for moved in ["aaa.jsonl", "zzz.jsonl"] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_754_121_000_000;
+            ledger.refresh(&home, now).unwrap();
+            let original = format!("{}{}", rollout_prefix(), rollout_event());
+            let path = write_rollout(&home, &original);
+            ledger.refresh(&home, now + 1).unwrap();
+            fs::write(
+                &path,
+                rollout_prefix().replace("rollout-ledger", "new-owner"),
+            )
+            .unwrap();
+            fs::write(
+                path.with_file_name(moved),
+                original.replace(":100,", ":101,").replace(":108}", ":109}"),
+            )
+            .unwrap();
+            let refresh = ledger.refresh(&home, now + 2).unwrap();
+            assert!(refresh.warnings.is_empty());
+            assert_eq!(query(&ledger).totals.tokens.total_tokens, 109);
+        }
+    }
+
+    #[test]
+    fn ordinary_replacement_retires_only_the_displaced_cursor_and_keeps_history() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000;
+        ledger.refresh(&home, now).unwrap();
+        let text = format!("{}{}invalid\nunfinished", rollout_prefix(), rollout_event());
+        let path = write_rollout(&home, &text);
+        let first = ledger.refresh(&home, now + 1).unwrap();
+        assert_eq!(
+            (
+                first.partial_lines,
+                first.warnings.len(),
+                first.events_added
+            ),
+            (1, 1, 1)
+        );
+        fs::write(&path, "no metadata\n").unwrap();
+        let missing = ledger.refresh(&home, now + 2).unwrap();
+        assert_eq!(missing.partial_lines, 1);
+        assert!(missing.warnings.len() >= 2);
+        let other = rollout_prefix().replace("rollout-ledger", "new-owner");
+        fs::write(path, &other).unwrap();
+        let replaced = ledger.refresh(&home, now + 3).unwrap();
+        assert_eq!(replaced.partial_lines, 0);
+        assert!(replaced.warnings.is_empty());
+        assert_eq!(query(&ledger).totals.requests, 1);
+        let next = ledger.refresh(&home, now + 4).unwrap();
+        assert_eq!((next.partial_lines, next.files_opened), (0, 0));
+        assert!(next.warnings.is_empty());
+    }
+
+    #[test]
+    fn nonpositive_times_and_cumulative_gaps_cannot_exempt_other_windows() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000;
+        ledger.refresh(&home, now - 10_000).unwrap();
+        for (i, (time, info)) in [
+            (0, serde_json::json!({})),
+            (-1, serde_json::json!({})),
+            (now - 5000, serde_json::json!({"total_token_usage":{}})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad =
+                serde_json::json!({"type":"token_count","timestamp":time,"payload":{"info":info}});
+            write_rollout(&home, &format!("{}{bad}\n", rollout_prefix()));
+            let refresh = ledger.refresh(&home, now + i as i64).unwrap();
+            assert_eq!(refresh.warnings.len(), 1);
+            assert!(
+                super::scoped_warning_times(&ledger.open_connection().unwrap(), "a", 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn successful_replay_drops_only_replaced_cursor_warnings() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_754_121_000_000;
+        ledger.refresh(&home, now).unwrap();
+        let path = write_rollout(&home, &format!("{}invalid\n", rollout_prefix()));
+        assert_eq!(ledger.refresh(&home, now + 1).unwrap().warnings.len(), 1);
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "UPDATE usage_metadata SET value='5' WHERE key='usage_parser_version'",
+                [],
+            )
+            .unwrap();
+        fs::write(
+            path,
+            rollout_prefix().replace("rollout-ledger", "new-owner"),
+        )
+        .unwrap();
+        assert!(ledger.refresh(&home, now + 2).unwrap().warnings.is_empty());
+    }
+
+    #[test]
     fn estimate_account_quota_isolates_accounts_and_aggregates_windows_in_one_scan() {
         let (_temp, ledger) = estimate_test_ledger();
         let now = 10_000_000_000_i64;
@@ -4199,6 +5801,36 @@ mod tests {
     }
 
     #[test]
+    fn v2_estimates_reject_fallback_rows_written_after_the_quality_migration() {
+        let (temp, ledger) = estimate_test_ledger();
+        let now = 10_000_000_000_i64;
+        let reset = now / 1000 + 3600;
+        ledger
+            .refresh(&temp.path().join("codex"), now - 18_000_000)
+            .unwrap();
+        ledger
+            .sync_official_account_identities(&[("local-a".into(), "canonical-a".into())])
+            .unwrap();
+        insert_estimate_event(&ledger, 1, now - 1000, "local-a", "estimated", Some(100));
+        let estimate = || {
+            ledger
+                .estimate_account_quota("canonical-a", &[(18_000, reset, 20.0)], now)
+                .unwrap()[0]
+                .success
+        };
+        assert!(estimate());
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "UPDATE usage_events SET usage_quality='compatible_fallback'",
+                [],
+            )
+            .unwrap();
+        assert!(!estimate());
+    }
+
+    #[test]
     fn estimate_account_quota_rejects_each_accuracy_gate() {
         let now = 10_000_000_000_i64;
         let reset_at = now / 1_000 + 3_600;
@@ -4286,21 +5918,130 @@ mod tests {
             .sync_official_pricing_catalog(Some(next), 1400)
             .unwrap();
         assert_eq!(cost(), 8);
-        // Earlier releases could mark a version complete before a racing scan inserted old costs.
-        db.execute_batch("UPDATE usage_metadata SET value='1300' WHERE key='official_pricing_repriced_version'; UPDATE usage_events SET estimated_cost_microusd=5").unwrap();
         drop(ledger);
-        let reopened = UsageLedger::open(&temp.path().join("app")).unwrap();
+        // Both previous markers could leave costs from a racing scan unrepaired.
+        for marker in ["1300", "2:1300"] {
+            db.execute(
+                "UPDATE usage_metadata SET value=?1 WHERE key='official_pricing_repriced_version'",
+                [marker],
+            )
+            .unwrap();
+            db.execute("UPDATE usage_events SET estimated_cost_microusd=5", [])
+                .unwrap();
+            let reopened = UsageLedger::open(&temp.path().join("app")).unwrap();
+            assert!(
+                reopened
+                    .sync_official_pricing_catalog(None, 1500)
+                    .unwrap()
+                    .1
+            );
+            assert_eq!(cost(), 8);
+            db.execute_batch(fail).unwrap();
+            assert!(
+                !reopened
+                    .sync_official_pricing_catalog(None, 1600)
+                    .unwrap()
+                    .1
+            );
+            db.execute_batch("DROP TRIGGER fail_price").unwrap();
+        }
+    }
+
+    #[test]
+    fn official_price_refresh_and_marker_upgrade_preserve_historical_api_costs() {
+        let (_temp, ledger) = estimate_test_ledger();
+        set_estimate_metadata(&ledger, 1000, 0);
+        insert_estimate_event(&ledger, 1, 1100, "official", "estimated", Some(1));
+        insert_estimate_event(&ledger, 2, 1101, "api", "estimated", Some(42));
+        let db = ledger.open_connection().unwrap();
+        db.execute_batch(
+            "UPDATE usage_events SET source_kind='provider', provider_id='api',
+                pricing_rule_id='retired', pricing_rule_version=7, pricing_rule_name='old rate'
+             WHERE event_ordinal=2;
+             CREATE TRIGGER protect_api BEFORE UPDATE ON usage_events WHEN OLD.source_kind='provider'
+             BEGIN SELECT RAISE(ABORT,'unexpected API reprice'); END;",
+        )
+        .unwrap();
+        let catalog = build_catalog(
+            "### Standard pricing data\n| Model | Input | Output |\n| --- | --- | --- |\n| gpt-5.6 | $1 | $4 |",
+            1200,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
-            reopened
-                .sync_official_pricing_catalog(None, 1500)
+            ledger
+                .sync_official_pricing_catalog(Some(catalog), 1200)
                 .unwrap()
                 .1
         );
-        assert_eq!(cost(), 8);
-        db.execute_batch(fail).unwrap();
+        db.execute_batch(
+            "UPDATE usage_metadata SET value='2:1200' WHERE key='official_pricing_repriced_version';
+             UPDATE usage_events SET estimated_cost_microusd=1 WHERE event_ordinal=1;",
+        )
+        .unwrap();
+        assert!(ledger.sync_official_pricing_catalog(None, 1300).unwrap().1);
+        let costs: (i64, i64) = db
+            .query_row(
+                "SELECT a.estimated_cost_microusd,b.estimated_cost_microusd
+                 FROM usage_events a, usage_events b WHERE a.event_ordinal=1 AND b.event_ordinal=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(costs, (5, 42));
+        db.execute_batch("DROP TRIGGER protect_api").unwrap();
+        let manual = ledger
+            .reprice(UsageRange {
+                start_at_ms: 1101,
+                end_at_ms: 1102,
+            })
+            .unwrap();
+        assert_eq!((manual.events_repriced, manual.unpriced_events), (1, 1));
+    }
+
+    #[test]
+    fn pricing_sync_covers_a_scan_committed_between_fetch_and_write_lock() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("home");
+        let event_ms = 1_785_578_401_000;
+        let fetched_at = event_ms - 1;
+        ledger.refresh(&home, fetched_at - 1).unwrap();
+        save_test_catalog(&ledger);
+        let catalog = build_catalog(
+            "### Standard pricing data\n| Model | Input | Cached input | Output |\n| --- | --- | --- | --- |\n| gpt-5.6-sol | $2 | $2 | $2 |",
+            fetched_at,
+            None,
+            None,
+        )
+        .unwrap();
+        // The scan wins the writer lock and commits a later event at the old rate.
+        write_rollout(&home, &format!("{}{}", rollout_prefix(), rollout_event()));
+        assert_eq!(ledger.refresh(&home, event_ms).unwrap().events_added, 1);
+        let db = ledger.open_connection().unwrap();
+        let cost = || {
+            db.query_row(
+                "SELECT estimated_cost_microusd FROM usage_events WHERE occurred_at_ms=?1",
+                [event_ms],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(cost(), 108);
+        let (active, repriced) = ledger
+            .sync_official_pricing_catalog(Some(catalog), fetched_at)
+            .unwrap();
+        assert!(repriced);
+        assert_eq!(cost(), 216);
         assert!(
-            !reopened
-                .sync_official_pricing_catalog(None, 1600)
+            !ledger
+                .sync_official_pricing_catalog(active, event_ms)
+                .unwrap()
+                .1
+        );
+        assert!(
+            !ledger
+                .sync_official_pricing_catalog(None, event_ms)
                 .unwrap()
                 .1
         );
@@ -4667,6 +6408,7 @@ mod tests {
             auth_source: Some("api_key".into()),
         };
         let event = ParsedUsageEvent {
+            reply: None,
             requested_tier: None,
             combined_since_ms: None,
             actual_tier: None,
@@ -4710,6 +6452,7 @@ mod tests {
             auth_source: Some("openai_oauth".into()),
         };
         let event = ParsedUsageEvent {
+            reply: None,
             requested_tier: None,
             combined_since_ms: None,
             actual_tier: None,
@@ -5197,6 +6940,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_boundary_warning_clears_when_child_task_starts() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex");
+        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+        let start = 1_785_542_400_000;
+        ledger.refresh(&home, start).unwrap();
+        let path = write_rollout(
+            &home,
+            &format!("{}\n{}", subagent_metadata(), subagent_prefix_tail()),
+        );
+        let first = ledger.refresh(&home, start + 1000).unwrap();
+        assert_eq!(first.warnings.len(), 1);
+        assert_eq!(first.warnings[0].message, super::PENDING_BOUNDARY_WARNING);
+        // A pre-upgrade ledger has only the last scan's warnings and cursor.
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "DELETE FROM usage_metadata WHERE key=?1",
+                [super::SCAN_GAPS],
+            )
+            .unwrap();
+        let unchanged = ledger.refresh(&home, start + 2000).unwrap();
+        assert_eq!(unchanged.warnings.len(), 1);
+        assert_eq!(unchanged.files_opened, 0);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(subagent_started_event().as_bytes())
+            .unwrap();
+        let resolved = ledger.refresh(&home, start + 3000).unwrap();
+        assert!(resolved.warnings.is_empty());
+        assert_eq!(resolved.events_added, 1);
+        assert_eq!(query(&ledger).totals.tokens.total_tokens, 15);
+    }
+
+    #[test]
     fn usage_replay_keeps_scan_warnings_visible_in_overview() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("codex");
@@ -5214,6 +6996,391 @@ mod tests {
         let overview = query(&ledger);
         assert_eq!(overview.warnings.len(), 1);
         assert_eq!(overview.warnings[0].message, refreshed.warnings[0].message);
+
+        // Simulate opening a ledger written by the old scanner.
+        ledger
+            .open_connection()
+            .unwrap()
+            .execute(
+                "DELETE FROM usage_metadata WHERE key=?1",
+                [super::SCAN_GAPS],
+            )
+            .unwrap();
+        let reopened = UsageLedger::open(&temp.path().join("app")).unwrap();
+        assert_eq!(
+            reopened
+                .refresh(&home, 1_754_121_002_000)
+                .unwrap()
+                .warnings
+                .len(),
+            1
+        );
+        append_new_usage(&home);
+        assert_eq!(
+            reopened
+                .refresh(&home, 1_754_121_003_000)
+                .unwrap()
+                .warnings
+                .len(),
+            1
+        );
+        let count = || {
+            super::read_metadata(
+                &reopened.open_connection().unwrap(),
+                "last_refresh_warning_count",
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(count(), "1");
+        write_rollout(&home, &format!("{}{}", rollout_prefix(), rollout_event()));
+        assert!(
+            reopened
+                .refresh(&home, 1_754_121_004_000)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        assert_eq!(count(), "0");
+        assert_eq!(query(&reopened).totals.requests, 1);
+    }
+
+    #[test]
+    fn complete_initial_snapshot_is_the_baseline_without_a_task_marker() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_785_578_400_000;
+        let initial = format!(
+            "{}{}",
+            rollout_prefix(),
+            cumulative_snapshot("2026-08-01T09:59:59Z", 100, 8, 1)
+        );
+        let path = write_rollout(&home, &initial);
+        assert_eq!(ledger.refresh(&home, now).unwrap().events_added, 0);
+        let db = ledger.open_connection().unwrap();
+        let baseline = db
+            .query_row("SELECT last_cumulative_usage FROM usage_cursors", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap();
+        assert_ne!(baseline, "null");
+        // Simulate the previous initial scan, which counted the ordinal but
+        // ignored the snapshot while waiting for a child task marker.
+        db.execute_batch(
+            "UPDATE usage_cursors SET last_cumulative_usage='null', speed_state='{}';",
+        )
+        .unwrap();
+        let duplicate = cumulative_snapshot("2026-08-01T10:00:01Z", 100, 8, 1);
+        fs::write(&path, format!("{initial}{duplicate}")).unwrap();
+        assert_eq!(ledger.refresh(&home, now + 1500).unwrap().events_added, 0);
+        let added = cumulative_snapshot("2026-08-01T10:00:02Z", 100, 8, 2);
+        fs::write(&path, format!("{initial}{duplicate}{added}")).unwrap();
+        assert_eq!(ledger.refresh(&home, now + 3000).unwrap().events_added, 1);
+        assert_eq!(query(&ledger).totals.tokens.total_tokens, 108);
+        assert_eq!(ledger.refresh(&home, now + 4000).unwrap().files_opened, 0);
+    }
+
+    #[test]
+    fn cumulative_gap_preserves_tokens_without_charging_the_latest_account() {
+        for (switched, returned) in [(true, false), (true, true), (false, false)] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_785_578_400_000;
+            save_test_catalog(&ledger);
+            ledger.refresh(&home, now - 20_000).unwrap();
+            let activate = |account: &str, time| {
+                ledger
+                    .record_activation(ActivationRecord {
+                        effective_at_ms: time,
+                        source_kind: UsageSourceKind::Official,
+                        provider_id: None,
+                        account_id: Some(account.into()),
+                        model_provider: Some("openai".into()),
+                        display_name_snapshot: format!("{account}-{time}"),
+                        auth_source: Some("openai_oauth".into()),
+                    })
+                    .unwrap()
+            };
+            activate("a", now);
+            activate(if switched { "b" } else { "a" }, now + 1500);
+            if returned {
+                activate("a", now + 1700);
+            }
+            let latest = if switched && !returned { "b" } else { "a" };
+            ledger
+                .sync_official_account_identities(&[
+                    ("a".into(), "a".into()),
+                    ("b".into(), "b".into()),
+                ])
+                .unwrap();
+            let first = cumulative_snapshot("2026-08-01T10:00:01Z", 10, 0, 1);
+            let gap = cumulative_snapshot("2026-08-01T10:00:02Z", 5, 0, 13);
+            let next = cumulative_snapshot("2026-08-01T10:00:03Z", 5, 0, 14);
+            let path = write_rollout(&home, &format!("{}{first}{gap}{next}", rollout_prefix()));
+            ledger.refresh(&home, now + 4000).unwrap();
+            assert_eq!(query(&ledger).totals.tokens.total_tokens, 70);
+            let db = ledger.open_connection().unwrap();
+            let id = db
+                .query_row(
+                    "SELECT account_id FROM usage_events WHERE total_tokens=55",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap();
+            assert_eq!(id.as_deref(), (!switched).then_some("a"));
+            ledger
+                .reprice(UsageRange {
+                    start_at_ms: now,
+                    end_at_ms: now + 4000,
+                })
+                .unwrap();
+            let price = db
+                .query_row(
+                    "SELECT estimated_cost_microusd FROM usage_events WHERE total_tokens=55",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap();
+            assert_eq!(price, (!switched).then_some(55));
+            if switched && !returned {
+                // A v2 scan assigned the full cumulative gap to the latest login.
+                db.execute_batch("UPDATE usage_events SET account_id='b',cost_status='estimated',estimated_cost_microusd=55 WHERE total_tokens=55;
+                    DELETE FROM usage_metadata WHERE key='cumulative_attribution_v4';").unwrap();
+                let offline = temp.path().join("offline.jsonl");
+                fs::rename(&path, &offline).unwrap();
+                ledger.refresh(&home, now + 4200).unwrap();
+                assert!(
+                    !ledger
+                        .estimate_account_quota("b", &[(20, now / 1000 + 10, 50.0)], now + 4000)
+                        .unwrap()[0]
+                        .success
+                );
+                let archived = home.join("archived_sessions");
+                fs::create_dir_all(&archived).unwrap();
+                fs::rename(offline, archived.join("moved.jsonl")).unwrap();
+                let upgraded = ledger.refresh(&home, now + 4500).unwrap();
+                assert_eq!((upgraded.events_added, upgraded.files_opened), (0, 1));
+                assert_eq!(query(&ledger).totals.tokens.total_tokens, 70);
+                assert_eq!(db.query_row("SELECT count(*) FROM usage_events WHERE account_id IS NULL AND estimated_cost_microusd IS NULL AND total_tokens=55",[], |r|r.get::<_,i64>(0)).unwrap(),1);
+                assert_eq!(ledger.refresh(&home, now + 4600).unwrap().files_opened, 0);
+            }
+            let windows = ledger
+                .estimate_account_quota(
+                    latest,
+                    &[(20, now / 1000 + 10, 50.0), (2, now / 1000 + 5, 50.0)],
+                    now + 4000,
+                )
+                .unwrap();
+            assert_eq!(windows[0].success, !switched, "{:?}", windows[0].reason);
+            assert!(windows[1].success, "{:?}", windows[1].reason);
+        }
+    }
+
+    #[test]
+    fn official_to_api_gap_blocks_quota_and_rechecks_legacy_provider_rows() {
+        let (temp, ledger) = estimate_test_ledger();
+        let home = temp.path().join("codex");
+        let now = 1_785_578_400_000;
+        save_test_catalog(&ledger);
+        ledger.refresh(&home, now - 20_000).unwrap();
+        ledger
+            .sync_official_account_identities(&[("a".into(), "a".into())])
+            .unwrap();
+        for (provider, offset) in [(false, 0), (true, 1500)] {
+            ledger
+                .record_activation(ActivationRecord {
+                    effective_at_ms: now + offset,
+                    source_kind: if provider {
+                        UsageSourceKind::Provider
+                    } else {
+                        UsageSourceKind::Official
+                    },
+                    provider_id: provider.then(|| "relay".into()),
+                    account_id: Some(if provider { "b" } else { "a" }.into()),
+                    model_provider: Some(if provider { "custom" } else { "openai" }.into()),
+                    display_name_snapshot: "fixture".into(),
+                    auth_source: Some(if provider { "api_key" } else { "openai_oauth" }.into()),
+                })
+                .unwrap();
+        }
+        let first = cumulative_snapshot("2026-08-01T10:00:01Z", 10, 0, 1);
+        let gap = cumulative_snapshot("2026-08-01T10:00:02Z", 5, 0, 13);
+        let next = cumulative_snapshot("2026-08-01T10:00:03Z", 5, 0, 14);
+        let path = write_rollout(&home, &format!("{}{first}{gap}{next}", rollout_prefix()));
+        ledger.refresh(&home, now + 4000).unwrap();
+        let db = ledger.open_connection().unwrap();
+        let estimate = |end| {
+            ledger
+                .estimate_account_quota("a", &[(20, now / 1000 + 10, 50.0)], end)
+                .unwrap()[0]
+                .success
+        };
+        let check = || {
+            let overview = query(&ledger);
+            assert_eq!(overview.totals.tokens.total_tokens, 70);
+            assert_eq!(overview.totals.unattributed_tokens, 55);
+            assert!(estimate(now + 2000)); // the snapshot end is exclusive
+            assert!(!estimate(now + 4000));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM usage_events WHERE total_tokens=55
+                      AND source_kind='unattributed' AND account_id IS NULL AND provider_id IS NULL
+                      AND cost_status='unattributed' AND estimated_cost_microusd IS NULL
+                      AND pricing_rule_id IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+                1
+            );
+        };
+        check();
+        ledger
+            .reprice(UsageRange {
+                start_at_ms: now,
+                end_at_ms: now + 4000,
+            })
+            .unwrap();
+        check();
+        // Older ledgers either charged the last API login or cleared the
+        // account but still counted the gap as a provider-only event.
+        for billed in [true, false] {
+            db.execute_batch(
+                "INSERT OR REPLACE INTO usage_metadata VALUES ('cumulative_attribution_v3','[]');
+                 DELETE FROM usage_metadata WHERE key='cumulative_attribution_v4';
+                 UPDATE usage_events SET source_kind='provider' WHERE total_tokens=55;
+                 UPDATE usage_events SET estimated_cost_microusd=123,cost_status='estimated'
+                   WHERE total_tokens=5;",
+            )
+            .unwrap();
+            if billed {
+                db.execute_batch(
+                    "UPDATE usage_events SET account_id='b',provider_id='relay',
+                       estimated_cost_microusd=55,cost_status='estimated',pricing_rule_id='legacy'
+                     WHERE total_tokens=55;",
+                )
+                .unwrap();
+            }
+            let offline = temp.path().join("offline.jsonl");
+            fs::rename(&path, &offline).unwrap();
+            ledger.refresh(&home, now + 4100).unwrap();
+            assert!(!estimate(now + 4000));
+            fs::rename(&offline, &path).unwrap();
+            let replay = ledger.refresh(&home, now + 4200).unwrap();
+            assert_eq!((replay.events_added, replay.files_opened), (0, 1));
+            check();
+            assert_eq!(
+                db.query_row(
+                    "SELECT estimated_cost_microusd FROM usage_events
+                     WHERE total_tokens=5 AND provider_id='relay' AND account_id='b'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+                123
+            );
+            assert_eq!(ledger.refresh(&home, now + 4300).unwrap().files_opened, 0);
+        }
+    }
+
+    #[test]
+    fn initial_partial_line_updates_context_without_billing_or_persisting_a_false_warning() {
+        for legacy_speed in [false, true] {
+            let (temp, ledger) = estimate_test_ledger();
+            let home = temp.path().join("codex");
+            let now = 1_785_578_400_000_i64;
+            let original = format!("{}{}", rollout_prefix(), rollout_event());
+            let path = write_rollout(&home, &original[..original.len() - 20]);
+            ledger.refresh(&home, now).unwrap();
+            if legacy_speed {
+                ledger
+                    .open_connection()
+                    .unwrap()
+                    .execute("UPDATE usage_cursors SET speed_state=NULL", [])
+                    .unwrap();
+            }
+            assert_eq!(ledger.refresh(&home, now + 1).unwrap().files_opened, 0);
+            fs::write(&path, &original[..original.len() - 4]).unwrap();
+            let pending = ledger.refresh(&home, now + 2).unwrap();
+            assert_eq!((pending.events_added, pending.partial_lines), (0, 1));
+            assert!(pending.warnings.is_empty());
+            assert_eq!(ledger.refresh(&home, now + 3).unwrap().files_opened, 0);
+            fs::write(&path, format!("{original}{}", rollout_event_later())).unwrap();
+            let finished = ledger.refresh(&home, now + 3000).unwrap();
+            assert_eq!((finished.events_added, finished.partial_lines), (1, 0));
+            assert!(finished.warnings.is_empty());
+            assert_eq!(
+                ledger
+                    .open_connection()
+                    .unwrap()
+                    .query_row("SELECT event_ordinal FROM usage_events", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(ledger.refresh(&home, now + 4000).unwrap().files_opened, 0);
+        }
+    }
+
+    #[test]
+    fn partial_tail_stays_visible_until_completed_without_reading_unchanged_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex");
+        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+        ledger.refresh(&home, 1_754_121_000_000).unwrap();
+        let text = format!("{}{}", rollout_prefix(), rollout_event());
+        write_rollout(&home, text.trim_end());
+        assert_eq!(
+            ledger
+                .refresh(&home, 1_754_121_001_000)
+                .unwrap()
+                .partial_lines,
+            1
+        );
+        let next = ledger.refresh(&home, 1_754_121_002_000).unwrap();
+        assert_eq!((next.partial_lines, next.files_opened), (1, 0));
+        assert_eq!(query(&ledger).warnings.len(), 1);
+        let unavailable = temp.path().join("temporarily-offline");
+        assert_eq!(
+            ledger
+                .refresh(&unavailable, 1_754_121_002_500)
+                .unwrap()
+                .partial_lines,
+            1
+        );
+        write_rollout(&home, &text);
+        let complete = ledger.refresh(&home, 1_754_121_003_000).unwrap();
+        assert_eq!((complete.partial_lines, complete.events_added), (0, 1));
+        assert!(query(&ledger).warnings.is_empty());
+    }
+
+    #[test]
+    fn scan_warning_metadata_failure_rolls_back_events_and_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex");
+        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+        ledger.refresh(&home, 1_754_121_000_000).unwrap();
+        write_rollout(
+            &home,
+            &format!("{}{}bad\n", rollout_prefix(), rollout_event()),
+        );
+        let db = ledger.open_connection().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_count BEFORE INSERT ON usage_metadata
+            WHEN NEW.key='last_refresh_warning_count' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+        assert!(ledger.refresh(&home, 1_754_121_001_000).is_err());
+        assert_eq!(query(&ledger).totals.requests, 0);
+        assert_eq!(
+            super::read_metadata(&db, "last_refreshed_at_ms")
+                .unwrap()
+                .as_deref(),
+            Some("1754121000000")
+        );
+        db.execute_batch("DROP TRIGGER fail_count").unwrap();
+        let recovered = ledger.refresh(&home, 1_754_121_002_000).unwrap();
+        assert_eq!((recovered.events_added, recovered.warnings.len()), (1, 1));
     }
 
     #[test]
@@ -5937,6 +8104,148 @@ mod tests {
     }
 
     #[test]
+    fn partial_zero_is_distinct_from_missing_cost_in_ledger_results() {
+        for amount in [None, Some(0), Some(123)] {
+            let (_temp, ledger) = estimate_test_ledger();
+            let start = 1_785_542_400_000;
+            set_estimate_metadata(&ledger, start, 0);
+            insert_estimate_event(&ledger, 1, start + 1, "local-a", "partial", amount);
+            let overview = query(&ledger);
+            assert_eq!(overview.rows[0].cost_status, CostStatus::Partial);
+            assert_eq!(
+                overview.rows[0].estimated_cost_microusd,
+                amount.map(|n| n as u64)
+            );
+            assert_eq!(overview.totals.partial_tokens, 2);
+        }
+    }
+
+    #[test]
+    fn repricing_keeps_unpriced_rule_metadata_scoped_to_each_transaction() {
+        let (_temp, ledger) = estimate_test_ledger();
+        let start = 1_785_542_400_000;
+        set_estimate_metadata(&ledger, start, 0);
+        for n in 1..=4 {
+            insert_estimate_event(&ledger, n, start + n, "local-a", "unpriced", None);
+        }
+        let db = ledger.open_connection().unwrap();
+        db.execute_batch(
+            "UPDATE usage_events SET source_kind='provider', provider_id='fixture',
+                model=CASE event_ordinal WHEN 3 THEN 'missing-rate' WHEN 4 THEN 'unmatched' ELSE 'gpt-5.6' END;
+             INSERT INTO pricing_rules(id,version,active,scope_kind,model_pattern,match_kind,
+                billing_mode,cache_write_included_in_input,effective_from_ms,created_at_ms,updated_at_ms) VALUES
+                ('retired',90,0,'global_model','gpt-5.6','exact','unpriced',1,0,0,0),
+                ('current',7,1,'global_model','gpt-5.6','exact','unpriced',1,0,0,0),
+                ('incomplete',21,1,'global_model','missing-rate','exact','token',1,0,0,0);"
+        ).unwrap();
+        for version in [7, 8] {
+            db.execute(
+                "UPDATE pricing_rules SET version=?1 WHERE id='current'",
+                [version],
+            )
+            .unwrap();
+            let result = ledger
+                .reprice(UsageRange {
+                    start_at_ms: start,
+                    end_at_ms: start + 5,
+                })
+                .unwrap();
+            assert_eq!((result.events_repriced, result.unpriced_events), (4, 4));
+            let mut stmt = db
+                .prepare(
+                    "SELECT pricing_rule_id, pricing_rule_name, pricing_rule_version
+                FROM usage_events WHERE cost_status='unpriced' AND estimated_cost_microusd IS NULL
+                ORDER BY event_ordinal",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let matched = (
+                Some("current".into()),
+                Some("gpt-5.6".into()),
+                Some(version),
+            );
+            assert_eq!(
+                rows,
+                vec![
+                    matched.clone(),
+                    matched,
+                    (
+                        Some("incomplete".into()),
+                        Some("missing-rate".into()),
+                        Some(21)
+                    ),
+                    (None, None, None),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn initial_price_and_reprice_use_the_same_stored_quality() {
+        for (provider, expected) in [(true, CostStatus::Estimated), (false, CostStatus::Partial)] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("codex");
+            let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+            save_test_catalog(&ledger);
+            ledger.refresh(&home, 1_754_121_000_000).unwrap();
+            ledger
+                .record_activation(ActivationRecord {
+                    effective_at_ms: 1_785_542_400_000,
+                    source_kind: UsageSourceKind::Official,
+                    provider_id: None,
+                    account_id: Some("official-account".into()),
+                    model_provider: Some("openai".into()),
+                    display_name_snapshot: "fixture".into(),
+                    auth_source: Some("openai_oauth".into()),
+                })
+                .unwrap();
+            let prefix = if provider {
+                rollout_prefix().to_string()
+            } else {
+                rollout_prefix().replace(r#","model_provider":"openai""#, "")
+            };
+            write_rollout(&home, &format!("{}{}", prefix, rollout_event()));
+            ledger.refresh(&home, 1_785_624_000_000).unwrap();
+            for pass in 0..3 {
+                if pass > 0 {
+                    ledger
+                        .reprice(UsageRange {
+                            start_at_ms: 1_785_542_400_000,
+                            end_at_ms: 1_785_628_800_000,
+                        })
+                        .unwrap();
+                }
+                let row = &query(&ledger).rows[0];
+                assert_eq!(row.cost_status, expected);
+                assert_eq!(row.estimated_cost_microusd, Some(108));
+                assert_eq!(row.pricing_rule_version, Some(20260801));
+            }
+            if !provider {
+                let db = ledger.open_connection().unwrap();
+                db.execute_batch(
+                    "DELETE FROM usage_metadata WHERE key='stored_quality_status_v1';
+                    UPDATE usage_events SET cost_status='estimated';",
+                )
+                .unwrap();
+                ledger.refresh(&home, 1_785_624_001_000).unwrap();
+                let repaired = &query(&ledger).rows[0];
+                assert_eq!(repaired.cost_status, CostStatus::Partial);
+                assert_eq!(repaired.estimated_cost_microusd, Some(108));
+            }
+        }
+    }
+
+    #[test]
     fn attributes_official_usage_and_uses_the_runtime_price_catalog() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("codex");
@@ -6042,6 +8351,102 @@ mod tests {
                 end_at_ms,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn daily_buckets_follow_calendar_dates_through_dst_and_skipped_midnights() {
+        use chrono::{NaiveDate, Timelike};
+        for (month, day, before, after, hours) in [(3, 8, -5, -4, 23), (11, 1, -4, -5, 25)] {
+            let first = NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+            let last = first + chrono::Days::new(2);
+            let starts = super::daily_bucket_starts(first, last, |t| {
+                let offset = if t.date() == first { before } else { after };
+                Some(t.and_utc().timestamp_millis() - offset * 3_600_000)
+            });
+            assert_eq!(starts.len(), 3);
+            assert_eq!(starts[1] - starts[0], hours * 3_600_000);
+            assert_eq!(starts[2] - starts[1], 24 * 3_600_000);
+        }
+        let first = NaiveDate::from_ymd_opt(2024, 2, 28).unwrap();
+        let last = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let starts = super::daily_bucket_starts(first, last, |t| {
+            (t.date() == last || (t.date() == first && t.hour() >= 1))
+                .then(|| t.and_utc().timestamp_millis())
+        });
+        assert_eq!(
+            starts,
+            [
+                first
+                    .and_hms_opt(1, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+                last.and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ledger_enables_incremental_reclamation_before_wal_and_reclaims_free_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(temp.path()).unwrap();
+        let db = ledger.open_connection().unwrap();
+        let pages = || {
+            db.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute_batch(
+            "CREATE TABLE scratch (data BLOB);
+                          INSERT INTO scratch VALUES(zeroblob(6291456));
+                          DROP TABLE scratch;",
+        )
+        .unwrap();
+        let before = pages();
+        assert!(before > super::FREELIST_VACUUM_THRESHOLD);
+        let result = ledger
+            .refresh(&temp.path().join("home"), 1_785_542_400_000)
+            .unwrap();
+        assert!(result.database_compacted);
+        assert_eq!(before - pages(), super::INCREMENTAL_VACUUM_LIMIT);
+    }
+
+    #[test]
+    fn existing_ledgers_keep_their_reclamation_mode_and_contents_on_reopen() {
+        for mode in [0, 1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = rusqlite::Connection::open(temp.path().join("usage.sqlite3")).unwrap();
+            db.pragma_update(None, "auto_vacuum", mode).unwrap();
+            db.execute_batch(
+                "CREATE TABLE preserved (v INTEGER); INSERT INTO preserved VALUES (42);",
+            )
+            .unwrap();
+            drop(db);
+            for _ in 0..2 {
+                let ledger = UsageLedger::open(temp.path()).unwrap();
+                ledger
+                    .refresh(&temp.path().join("home"), 1_785_542_400_000)
+                    .unwrap();
+                let db = ledger.open_connection().unwrap();
+                assert_eq!(
+                    db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                        .unwrap(),
+                    mode
+                );
+                assert_eq!(
+                    db.query_row("SELECT v FROM preserved", [], |row| row.get::<_, i64>(0))
+                        .unwrap(),
+                    42
+                );
+            }
+        }
     }
 
     #[test]

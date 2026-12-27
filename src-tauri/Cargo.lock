@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "codex-tools"
-version = "0.7.19"
+version = "0.7.20"
 dependencies = [
  "anyhow",
  "axum",

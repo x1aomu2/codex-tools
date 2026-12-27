@@ -3,12 +3,56 @@
 use super::{ActivationSnapshot, UsageLedger, classify_model_provider, read_metadata};
 use crate::{
     models::{AppError, SubscriptionUsageRow, TokenBreakdown, UsageSourceKind},
-    subscription_pricing::{Catalog, quote},
+    subscription_pricing::{BASELINE, Catalog, eligible_model, quote},
     usage_log::{ParsedUsageEvent, UsageQuality},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(super) const WARNING_KEY: &str = "subscription_pricing_warning";
+const WARNING_KEY: &str = "subscription_pricing_warning";
+const REQUEST_KEY: &str = "subscription_pricing_last_request_ms";
+
+fn pricing_warning(
+    db: &Connection,
+    candidates: Vec<(String, String, i64)>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(error) = read_metadata(db, WARNING_KEY)? {
+        return Ok(Some(error));
+    }
+    // Compare only the models and speeds in this view, including on the first
+    // download. A retired model unrelated to this usage must not raise an alert.
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = db
+        .prepare("SELECT normalized_json FROM subscription_catalogs ORDER BY fetched_at_ms DESC")?;
+    let mut snapshots = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let Some(json) = snapshots.next().transpose()? else {
+        return Ok(None);
+    };
+    let current: Catalog = serde_json::from_str(&json)?;
+    let missing = candidates
+        .into_iter()
+        .filter(|(model, speed, _)| !current.covers(model, speed))
+        .collect::<std::collections::BTreeSet<_>>();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let lost = |old: &Catalog| {
+        missing
+            .iter()
+            .any(|(model, speed, at)| old.fetched_at_ms <= *at && old.covers(model, speed))
+    };
+    let message = "新订阅价目缺少部分模型或速度档位，对应用量无法估算积分。";
+    if current.fetched_at_ms >= BASELINE.fetched_at_ms && lost(&BASELINE) {
+        return Ok(Some(message.into()));
+    }
+    for previous in snapshots {
+        if lost(&serde_json::from_str(&previous?)?) {
+            return Ok(Some(message.into()));
+        }
+    }
+    Ok(None)
+}
 
 pub(super) fn official_login(a: &ActivationSnapshot) -> bool {
     a.source_kind == UsageSourceKind::Official
@@ -26,7 +70,7 @@ pub(super) fn compatible_provider(provider: Option<&str>) -> bool {
     provider.is_none() || classify_model_provider(provider) == Some(UsageSourceKind::Official)
 }
 
-fn speed(tier: Option<&str>) -> &str {
+pub(super) fn speed(tier: Option<&str>) -> &str {
     match tier {
         Some("default" | "standard") => "standard",
         Some("priority" | "fast") => "fast",
@@ -105,12 +149,27 @@ impl UsageLedger {
 
     pub(crate) fn sync_subscription_catalog(
         &self,
+        requested_at_ms: i64,
         incoming: Option<Catalog>,
     ) -> Result<bool, AppError> {
         let mut db = self.open_connection()?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(anyhow::Error::from)?;
+        // Request order is separate from the rate's effective time. Even an
+        // unchanged response or failure supersedes an older in-flight request.
+        if read_metadata(&tx, REQUEST_KEY)?.is_some_and(|value| {
+            value
+                .parse::<i64>()
+                .is_ok_and(|latest| requested_at_ms <= latest)
+        }) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO usage_metadata(key,value) VALUES (?1,?2)",
+            params![REQUEST_KEY, requested_at_ms.to_string()],
+        )
+        .map_err(anyhow::Error::from)?;
         let was_failed = read_metadata(&tx, WARNING_KEY)?.is_some();
         let mut changed = false;
         if let Some(catalog) = incoming {
@@ -119,10 +178,17 @@ impl UsageLedger {
                 [], |r| r.get::<_, String>(0),
             ).optional().map_err(anyhow::Error::from)?
                 .map(|json| serde_json::from_str::<Catalog>(&json)).transpose().map_err(anyhow::Error::from)?;
-            // A delayed network response must not supersede a newer snapshot.
-            if previous.as_ref().is_none_or(|old| {
-                catalog.fetched_at_ms > old.fetched_at_ms && !old.same_rates(&catalog)
+            // A delayed response cannot replace a newer catalog or clear its warning.
+            if previous.as_ref().is_some_and(|old| {
+                catalog.fetched_at_ms < old.fetched_at_ms
+                    || (catalog.fetched_at_ms == old.fetched_at_ms && !old.same_rates(&catalog))
             }) {
+                return Ok(false);
+            }
+            if previous
+                .as_ref()
+                .is_none_or(|old| !old.same_rates(&catalog))
+            {
                 tx.execute("INSERT INTO subscription_catalogs(fetched_at_ms,normalized_json) VALUES (?1,?2)",
                            params![catalog.fetched_at_ms, serde_json::to_string(&catalog).map_err(anyhow::Error::from)?])
                     .map_err(anyhow::Error::from)?;
@@ -248,11 +314,11 @@ pub(super) fn reprice(
     Ok(())
 }
 
-pub(super) fn rows(
+pub(super) fn rows_and_warning(
     db: &Connection,
     start: i64,
     end: i64,
-) -> anyhow::Result<Vec<SubscriptionUsageRow>> {
+) -> anyhow::Result<(Vec<SubscriptionUsageRow>, Option<String>)> {
     let mut stmt = db.prepare(
         "WITH aliases AS (
            SELECT local_account_id,canonical_account_id FROM account_identity_aliases
@@ -271,7 +337,13 @@ pub(super) fn rows(
                   COUNT(*) AS requests, SUM(e.input_tokens) AS inputs,SUM(e.cached_input_tokens) AS cached,
                   SUM(e.cache_write_input_tokens) AS writes,SUM(e.output_tokens) AS outputs,
                   SUM(e.reasoning_output_tokens) AS reasoning,SUM(e.total_tokens) AS total,
-                  MIN(e.event_id) AS row_key
+                  MIN(e.event_id) AS row_key,
+                  MAX(e.occurred_at_ms) FILTER (
+                     WHERE s.microcredits IS NULL AND s.free_review=0 AND s.complete=1
+                       AND e.total_tokens=e.input_tokens+e.output_tokens
+                       AND e.cached_input_tokens<=e.input_tokens
+                       AND e.reasoning_output_tokens<=e.output_tokens
+                  ) AS latest_quotable
            FROM subscription_usage s JOIN usage_events e USING(event_id)
            LEFT JOIN aliases a ON a.local_account_id=e.account_id
            WHERE e.source_kind='official' AND e.provider_id IS NULL AND e.account_id IS NOT NULL
@@ -282,13 +354,14 @@ pub(super) fn rows(
          SELECT g.*, l.local_id FROM grouped g LEFT JOIN local_ids l ON l.canonical_account_id=g.owner
          ORDER BY g.total DESC, g.row_key"
     )?;
+    let mut candidates = Vec::new();
     let records = stmt.query_map(
         params![start, end, super::OFFICIAL_IDENTITY_PROVIDER_ID],
         |row| {
             let free: bool = row.get("free_review")?;
             let amount: Option<u64> = row.get("credits")?;
             let estimated_cost_microusd: Option<u64> = row.get("api_cost")?;
-            Ok(SubscriptionUsageRow {
+            let record = SubscriptionUsageRow {
                 key: row.get("row_key")?,
                 account_id: row.get("owner")?,
                 local_account_id: row.get("local_id")?,
@@ -322,8 +395,23 @@ pub(super) fn rows(
                     "unpriced"
                 }
                 .into(),
-            })
+            };
+            // Reuse the grouped query so incomplete or pre-catalog events
+            // cannot be mistaken for a newly removed price.
+            if let Some(at) = row.get::<_, Option<i64>>("latest_quotable")? {
+                candidates.extend(
+                    eligible_model(&record.model, &record.speed, record.plan_type.as_deref())
+                        .map(|(model, _)| (model, record.speed.clone(), at)),
+                );
+            }
+            Ok(record)
         },
     )?;
-    Ok(records.collect::<rusqlite::Result<_>>()?)
+    let rows = records.collect::<rusqlite::Result<Vec<_>>>()?;
+    let warning = if rows.is_empty() {
+        None
+    } else {
+        pricing_warning(db, candidates)?
+    };
+    Ok((rows, warning))
 }

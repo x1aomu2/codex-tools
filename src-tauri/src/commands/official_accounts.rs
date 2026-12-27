@@ -93,6 +93,7 @@ fn apply_successful_quota_snapshot(
     snapshot.fetched_at = Some(now);
     snapshot.error = None;
     snapshot.error_code = None;
+    snapshot.error_http_status = None;
     snapshot.reset_credits = reset_credits;
     // 新额度快照的百分比不能与旧快照的金额混用；同周期旧估算也必须重新计算。
     let current_windows = estimate_window_ids(snapshot);
@@ -421,8 +422,9 @@ async fn connections_refresh_login_in_store(
         CredentialMaintenanceOutcome::WaitingRetry
             | CredentialMaintenanceOutcome::ReauthenticationRequired
     ) {
-        let quota = refresh_official_quota(store, center, _client, activation, id).await?;
-        crate::credential_maintenance::record_login_verification(store, id, &quota)?;
+        let (expected, quota) = fetch_official_quota(store, None, _client, activation, id).await?;
+        let _guard = activation.0.lock().await;
+        store.save_official_account_quota(&expected, quota, true)?;
     }
     Ok(CredentialMaintenanceResult {
         account: store.official_account_view(id)?,
@@ -437,34 +439,43 @@ async fn refresh_official_quota(
     activation: &ActivationLock,
     account_id: &str,
 ) -> Result<ProviderAccountQuota, AppError> {
-    let snapshot = fetch_official_quota(store, center, client, activation, account_id).await?;
-    store.save_official_account_quota(account_id, snapshot.clone())
+    let (expected, snapshot) =
+        fetch_official_quota(store, Some(center), client, activation, account_id).await?;
+    store.save_official_account_quota(&expected, snapshot, false)
 }
 
 async fn fetch_official_quota(
     store: &Store,
-    center: &AuthCenter,
+    center: Option<&AuthCenter>,
     client: &ApiClient,
     activation: &ActivationLock,
     account_id: &str,
-) -> Result<ProviderAccountQuota, AppError> {
+) -> Result<(StoredOfficialAccount, ProviderAccountQuota), AppError> {
     let _quota_guard = client.1.lock().await;
     let stored = store.official_account(account_id)?;
     let now = chrono::Utc::now().timestamp();
-    let mut snapshot = stored.quota.clone();
-    snapshot.last_attempt_at = Some(now);
-    let account = match account_for_quota(store, center, activation, account_id).await {
-        Ok(account) => account,
-        Err(error) => {
-            snapshot.status = match error {
-                AppError::InvalidConfig(_) => QuotaStatus::Unauthorized,
-                AppError::StaleOperation | AppError::Internal(_) => QuotaStatus::Error,
-            };
-            snapshot.error = Some(error.to_string());
-            snapshot.error_code = None;
-            return Ok(snapshot);
+    // Verification follows maintenance and must never trigger a second OAuth exchange.
+    let account = if let Some(center) = center {
+        match account_for_quota(store, center, activation, account_id).await {
+            Ok(account) => account,
+            Err(error) => {
+                let mut snapshot = stored.quota.clone();
+                snapshot.last_attempt_at = Some(now);
+                snapshot.status = match error {
+                    AppError::InvalidConfig(_) => QuotaStatus::Unauthorized,
+                    AppError::StaleOperation | AppError::Internal(_) => QuotaStatus::Error,
+                };
+                snapshot.error = Some(error.to_string());
+                snapshot.error_code = None;
+                snapshot.error_http_status = None;
+                return Ok((stored, snapshot));
+            }
         }
+    } else {
+        stored
     };
+    let mut snapshot = account.quota.clone();
+    snapshot.last_attempt_at = Some(now);
     let http = client.current()?;
     let mut quota_result = official_quota::fetch_quota(&http, &account).await;
     if matches!(&quota_result, Err(error) if error.is_retryable()) {
@@ -482,13 +493,9 @@ async fn fetch_official_quota(
                 chrono::Utc::now().timestamp(),
             );
         }
-        Err(error) => {
-            snapshot.status = error.status;
-            snapshot.error = Some(error.message);
-            snapshot.error_code = error.code;
-        }
+        Err(error) => error.apply_to(&mut snapshot),
     }
-    Ok(snapshot)
+    Ok((account, snapshot))
 }
 
 async fn account_for_quota(
@@ -821,17 +828,19 @@ async fn connections_refresh_all_quota_in_store(
             .collect::<Vec<_>>()
     })?;
     let requests = account_ids.into_iter().map(|account_id| async move {
-        let quota = fetch_official_quota(store, center, client, activation, &account_id).await?;
-        Ok::<_, AppError>((account_id, quota))
+        fetch_official_quota(store, Some(center), client, activation, &account_id).await
     });
-    let fetched = stream::iter(requests)
+    let mut fetched = stream::iter(requests)
         .buffered(QUOTA_REFRESH_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
-    store.save_official_account_quotas(&fetched)?;
+    store.save_official_account_quotas(&mut fetched)?;
     Ok(fetched
         .into_iter()
-        .map(|(account_id, quota)| QuotaRefreshResult { quota, account_id })
+        .map(|(expected, quota)| QuotaRefreshResult {
+            quota,
+            account_id: expected.id,
+        })
         .collect())
 }
 
@@ -1259,6 +1268,7 @@ mod tests {
         let mut snapshot = ProviderAccountQuota {
             estimates: vec![estimate.clone()],
             error: Some("旧错误".into()),
+            error_http_status: Some(reqwest::StatusCode::FORBIDDEN),
             ..Default::default()
         };
         apply_successful_quota_snapshot(
@@ -1280,6 +1290,7 @@ mod tests {
         assert!(snapshot.estimates.is_empty());
         assert_eq!(snapshot.fetched_at, Some(42));
         assert!(snapshot.error.is_none());
+        assert!(snapshot.error_http_status.is_none());
     }
 
     #[test]
@@ -1947,7 +1958,9 @@ mod tests {
             fetched_at: Some(42),
             ..Default::default()
         };
-        store.save_official_account_quota(&saved.id, quota).unwrap();
+        store
+            .save_official_account_quota(&saved, quota, false)
+            .unwrap();
         store
             .connections_activate_official_account(&saved.id)
             .unwrap();

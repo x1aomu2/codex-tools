@@ -100,8 +100,17 @@ export type TokenBreakdown = {
   totalTokens: number
 }
 
+export type OutputSpeed = {
+  tier: string
+  tokens: number
+  durationMs: number
+  samples: number
+  confirmed: number
+}
+
 export type UsageRow = {
   key: string
+  outputSpeeds?: OutputSpeed[]
   model: string
   sourceKind: UsageSourceKind
   providerId?: string

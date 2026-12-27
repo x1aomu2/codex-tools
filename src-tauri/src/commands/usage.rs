@@ -114,12 +114,15 @@ pub(crate) async fn usage_refresh_official_pricing(
         if !ledger.has_subscription_history()? {
             return Ok::<_, AppError>(false);
         }
+        let requested_at_ms = chrono::Utc::now().timestamp_millis();
         let result =
             fetch_subscription_catalog(http.get(crate::subscription_pricing::SOURCE_URL)).await;
         let ledger = ledger.clone();
-        tokio::task::spawn_blocking(move || ledger.sync_subscription_catalog(result.ok()))
-            .await
-            .map_err(|error| AppError::Internal(error.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            ledger.sync_subscription_catalog(requested_at_ms, result.ok())
+        })
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?
     };
     // Public price documents only. Failures in one price source must not
     // invalidate the last verified catalog for the other billing system.
@@ -429,10 +432,11 @@ mod pricing_sync_tests {
                 let index = visits.fetch_add(1, Ordering::Relaxed);
                 sent.send(headers).unwrap();
                 async move {
-                    let (status, body) = if index == 1 {
-                        (StatusCode::OK, DOC)
-                    } else {
-                        (StatusCode::NOT_MODIFIED, "")
+                    let (status, body) = match index {
+                        2 => (StatusCode::OK, DOC.to_owned()),
+                        4 => (StatusCode::OK, DOC.replace("$1 |", "$1<sup>2</sup> |")),
+                        5 => (StatusCode::OK, DOC.replace("$1 |", "$1[2](#note) |")),
+                        _ => (StatusCode::NOT_MODIFIED, String::new()),
                     };
                     (
                         status,
@@ -451,13 +455,26 @@ mod pricing_sync_tests {
         let old = ledger.official_pricing_catalog().unwrap().unwrap();
         assert_eq!(old.parser_version, 0);
         assert!(old.models["test-model"].short.cache_write.is_none());
+        // v4 could join a price and a numeric Markdown link. A 304 cannot
+        // validate that normalized result or authorize a new calculation.
+        db.execute(
+            "UPDATE official_pricing_catalogs SET normalized_json=json_set(normalized_json, '$.parserVersion', 4)",
+            [],
+        ).unwrap();
+        assert!(refresh().await.is_err());
+        assert_eq!(cost(), 10);
+        // A v3 cache also needs a new body, even with the same source hash.
+        db.execute(
+            "UPDATE official_pricing_catalogs SET normalized_json=json_set(normalized_json, '$.parserVersion', 3)",
+            [],
+        ).unwrap();
         let fresh = refresh().await.unwrap();
         assert_eq!(fresh.content_sha256.as_deref(), Some(hash.as_str()));
         assert!(fresh.usage_repriced);
         assert_eq!(cost(), 14);
         assert_eq!(fresh.rates[0].short.cache_write, Some(2_000_000));
         assert_eq!(fresh.rates[0].short.cache_write_12h, Some(5_000_000));
-        for _ in 0..2 {
+        for _ in 0..3 {
             let headers = received.recv().await.unwrap();
             assert!(!headers.contains_key(header::IF_NONE_MATCH));
             assert!(!headers.contains_key(header::IF_MODIFIED_SINCE));
@@ -466,6 +483,12 @@ mod pricing_sync_tests {
         let headers = received.recv().await.unwrap();
         assert_eq!(headers[header::IF_NONE_MATCH], ETAG);
         assert_eq!(headers[header::IF_MODIFIED_SINCE], DATE);
+        let valid = ledger.official_pricing_catalog().unwrap().unwrap();
+        for _ in 0..2 {
+            assert!(refresh().await.is_err());
+            assert_eq!(ledger.official_pricing_catalog().unwrap().unwrap(), valid);
+            assert_eq!(cost(), 14);
+        }
         server.abort();
     }
 }

@@ -460,8 +460,10 @@ async fn refresh_active_models(
             ProviderApiType::Chat => proxy.base_url(),
         };
         match codex::refresh_background_model_files(store, &home, &current, &url, changed) {
-            Ok(false) => return Ok(None),
-            Ok(true) => {}
+            Ok(codex::BackgroundModelRefresh::Unchanged) => return Ok(None),
+            Ok(codex::BackgroundModelRefresh::Updated) => {}
+            #[cfg(windows)]
+            Ok(codex::BackgroundModelRefresh::Unconfirmed(error)) => return Err(error),
             Err(error) if changed => {
                 return Err(rollback_model_refresh(
                     store,

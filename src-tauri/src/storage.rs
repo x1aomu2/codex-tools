@@ -25,6 +25,40 @@ const MAX_STATE_TRANSACTION_BYTES: u64 = 129 * 1024 * 1024;
 #[cfg(test)]
 const MAX_APP_DATA_BYTES: u64 = crate::json_store::MAX_JSON_BYTES;
 
+// A fresh profile may not have both optional roots. An unreadable subtree
+// does not establish that there are no sessions or recovery journals in it.
+pub(crate) fn optional_rollout_entry(
+    entry: walkdir::Result<walkdir::DirEntry>,
+) -> anyhow::Result<Option<walkdir::DirEntry>> {
+    match entry {
+        Ok(entry) => {
+            // WalkDir can report a Windows junction itself as the root entry.
+            // Follow only this root link, as codex_rollout_walks does.
+            anyhow::ensure!(
+                entry.depth() != 0
+                    || entry.file_type().is_dir()
+                    || fs::metadata(entry.path())?.is_dir(),
+                "会话根路径不是目录：{}",
+                entry.path().display()
+            );
+            Ok(Some(entry))
+        }
+        Err(error)
+            if error.depth() == 0
+                && error
+                    .io_error()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && error.path().is_some_and(|path| {
+                    fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn codex_rollout_walks(home: &Path) -> impl Iterator<Item = walkdir::WalkDir> {
     let mut seen = BTreeSet::new();
     ["sessions", "archived_sessions"]
@@ -105,6 +139,9 @@ pub struct Store {
     state: Arc<RwLock<AppConfig>>,
     persist_mutex: Arc<Mutex<()>>,
     pending_official_import: Arc<Mutex<Option<PendingOfficialImport>>>,
+    // Configuration sync has no RepairResult in its public response. Keep
+    // the last non-fatal repair notice local to this Store and Codex home.
+    repair_notice: Arc<Mutex<Option<(PathBuf, String)>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -214,12 +251,12 @@ impl Store {
         // 并修正因此产生的悬空 active 选择。
         requires_persist |= remove_tombstoned_connections(&mut state);
 
+        // v1 回退样本可能放大估算。先筛选估算版本，避免同一窗口内
+        // 时间较新的旧估算在账号归并时覆盖有效的 v2 结果。
+        requires_persist |= discard_outdated_quota_estimates(&mut state);
         // 每次加载后都归并当前根目录中已经写入的同身份重复记录；无重复状态
         // 不会触发持久化。
         requires_persist |= merge_current_duplicate_official_accounts(&mut state);
-        // 旧算法的估算金额会放大事件，缺失版本字段按 0 处理；加载时必须从持久化
-        // 状态撤销，避免页面在下一次重新估算前继续显示错误金额。
-        requires_persist |= discard_outdated_quota_estimates(&mut state);
 
         let files_incomplete = !state_files_complete(
             &path,
@@ -269,6 +306,7 @@ impl Store {
             state: Arc::new(RwLock::new(state)),
             persist_mutex: Arc::new(Mutex::new(())),
             pending_official_import: Arc::new(Mutex::new(pending)),
+            repair_notice: Arc::default(),
         };
         // The main journal was already recovered above and this Store is
         // still private to the caller creating it.
@@ -438,6 +476,32 @@ impl Store {
 
     pub fn codex_home_setting(&self) -> Result<String, AppError> {
         Ok(self.read_state()?.codex.home.clone())
+    }
+
+    pub(crate) fn record_repair_notice(&self, home: PathBuf, repair: &RepairResult) {
+        if !repair.repair_complete {
+            return;
+        }
+        let mut notice = self.repair_notice.lock().unwrap_or_else(|e| e.into_inner());
+        *notice = (!repair.warnings.is_empty()).then(|| {
+            tracing::warn!(
+                operation = "session_repair",
+                outcome = "completed_with_warnings",
+                warning_count = repair.warnings.len()
+            );
+            (
+                home,
+                format!("上次会话修复：{}", repair.warnings.join("；")),
+            )
+        });
+    }
+
+    pub(crate) fn repair_notice(&self, home: &Path) -> Option<String> {
+        let notice = self.repair_notice.lock().unwrap_or_else(|e| e.into_inner());
+        notice
+            .as_ref()
+            .filter(|(path, _)| path == home)
+            .map(|(_, text)| text.clone())
     }
 
     pub fn codex_app_setting(&self) -> Result<Option<String>, AppError> {
@@ -1040,20 +1104,23 @@ impl Store {
 
     pub(crate) fn save_credential_refresh_state(
         &self,
-        id: &str,
+        expected: &StoredOfficialAccount,
         refresh: CredentialRefreshState,
     ) -> Result<(), AppError> {
         self.update(|state| {
-            if !state
+            let current = state
                 .official_accounts
                 .iter()
-                .any(|account| account.id == id)
-            {
-                return Err(AppError::InvalidConfig(
-                    "OpenAI 账号不存在，可能已被删除。".into(),
-                ));
+                .find(|account| account.id == expected.id)
+                .ok_or_else(|| {
+                    AppError::InvalidConfig("OpenAI 账号不存在，可能已被删除。".into())
+                })?;
+            if current.credential.tokens != expected.credential.tokens {
+                return Err(AppError::StaleOperation);
             }
-            state.credential_refresh.insert(id.to_owned(), refresh);
+            state
+                .credential_refresh
+                .insert(expected.id.clone(), refresh);
             Ok(())
         })
     }
@@ -1361,9 +1428,11 @@ impl Store {
 
     pub fn save_official_account_quota(
         &self,
-        id: &str,
+        expected: &StoredOfficialAccount,
         quota: ProviderAccountQuota,
+        verify_login: bool,
     ) -> Result<ProviderAccountQuota, AppError> {
+        let id = expected.id.as_str();
         self.update(|state| {
             let account = state
                 .official_accounts
@@ -1372,6 +1441,17 @@ impl Store {
                 .ok_or_else(|| {
                     AppError::InvalidConfig("OpenAI 账号不存在，可能已被删除。".into())
                 })?;
+            if account.credential.tokens != expected.credential.tokens
+                || account.quota != expected.quota
+            {
+                return Err(AppError::StaleOperation);
+            }
+            if verify_login {
+                crate::credential_maintenance::record_login_verification(
+                    state.credential_refresh.entry(id.to_owned()).or_default(),
+                    &quota,
+                );
+            }
             account.quota = quota.clone();
             Ok(quota)
         })
@@ -1381,22 +1461,25 @@ impl Store {
     /// 都克隆并重写全部状态文件。已被删除的账号会被跳过。
     pub fn save_official_account_quotas(
         &self,
-        quotas: &[(String, ProviderAccountQuota)],
+        quotas: &mut Vec<(StoredOfficialAccount, ProviderAccountQuota)>,
     ) -> Result<(), AppError> {
         if quotas.is_empty() {
             return Ok(());
         }
-        self.update(|state| {
-            for (id, quota) in quotas {
-                if let Some(account) = state
-                    .official_accounts
-                    .iter_mut()
-                    .find(|account| account.id == *id)
-                {
-                    account.quota = quota.clone();
-                }
-            }
-            Ok(())
+        self.update_if_changed(|state| {
+            // Ignore only the rows superseded while the HTTP requests were in flight.
+            quotas.retain(|(expected, quota)| {
+                let Some(account) = state.official_accounts.iter_mut().find(|account| {
+                    account.id == expected.id
+                        && account.credential.tokens == expected.credential.tokens
+                        && account.quota == expected.quota
+                }) else {
+                    return false;
+                };
+                account.quota = quota.clone();
+                true
+            });
+            Ok(((), !quotas.is_empty()))
         })
     }
 
@@ -1491,10 +1574,20 @@ impl Store {
             if account.credential == *credential && account.expires_at == expires_at {
                 return Ok(account.clone());
             }
+            // A timestamp-only sync must not bypass retry or sign-in gates.
+            let previous = &account.credential.tokens;
+            if previous != &credential.tokens {
+                if previous.refresh_token != credential.tokens.refresh_token {
+                    state.unconfirmed_official_refreshes.remove(id);
+                }
+                reset_credential_gates(
+                    state.credential_refresh.get_mut(id),
+                    previous.refresh_token != credential.tokens.refresh_token,
+                );
+            }
             account.credential = credential.clone();
             account.expires_at = expires_at;
             account.updated_at = chrono::Utc::now().timestamp();
-            state.credential_refresh.remove(id);
             Ok(account.clone())
         })
     }
@@ -1610,6 +1703,18 @@ fn import_refresh_key(fingerprint: &str) -> String {
     format!("import:{fingerprint}")
 }
 
+fn reset_credential_gates(refresh: Option<&mut CredentialRefreshState>, rotated: bool) {
+    let Some(refresh) = refresh else { return };
+    refresh.verification = LoginVerificationStatus::Unknown;
+    if rotated {
+        // Retry limits belong to the old refresh token. Keep the historical timestamps.
+        refresh.status = CredentialRefreshStatus::Unknown;
+        refresh.next_retry_at = None;
+        refresh.last_attempt_at = None;
+        refresh.retry_count = 0;
+    }
+}
+
 fn save_refreshed_official_account_in_state(
     state: &mut AppConfig,
     id: &str,
@@ -1683,6 +1788,7 @@ fn save_official_accounts_in_state(
             });
         if let Some(existing_index) = existing_index {
             let existing = &state.official_accounts[existing_index];
+            let tokens_changed = existing.credential.tokens != incoming.credential.tokens;
             let refresh_token_changed = existing.credential.tokens.refresh_token
                 != incoming.credential.tokens.refresh_token;
             incoming.id = existing.id.clone();
@@ -1740,17 +1846,14 @@ fn save_official_accounts_in_state(
                         .insert(retained_id.clone(), merged_refresh);
                 }
             }
-            if refresh_token_changed
-                && state
-                    .unconfirmed_official_refreshes
-                    .remove(&retained_id)
-                    .is_some()
-            {
-                if let Some(refresh) = state.credential_refresh.get_mut(&retained_id) {
-                    if refresh.status == CredentialRefreshStatus::ReauthenticationRequired {
-                        refresh.status = CredentialRefreshStatus::Unknown;
-                    }
-                }
+            if refresh_token_changed {
+                state.unconfirmed_official_refreshes.remove(&retained_id);
+            }
+            if tokens_changed {
+                reset_credential_gates(
+                    state.credential_refresh.get_mut(&retained_id),
+                    refresh_token_changed,
+                );
             }
             saved_accounts.push(incoming);
             continue;
@@ -2477,9 +2580,23 @@ pub(crate) struct UnfinishedFilePublication {
     quarantine_error: std::io::Error,
 }
 
+// ReplaceFileW succeeded, but a later edit and an uncleared backup need
+// separate handling. Neither condition proves that the managed model changed.
+#[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+#[error("当前配置已改变，换出的文件保留在 {0}。")]
+pub(crate) struct EditedConfigWithBackup(PathBuf);
+
 #[derive(Debug)]
 pub(crate) enum ConditionalWrite {
     Changed,
+    // The original was verified, but the newly published config was edited.
+    #[cfg(windows)]
+    ConfigEdited,
+    // ReplaceFileW committed, but one of the two files could not be verified.
+    // Rolling back only the caller's catalog would split the published state.
+    #[cfg(windows)]
+    ConfigUnconfirmed(String),
     Written {
         retained: Option<PathBuf>,
         publication: FilePublication,
@@ -2498,6 +2615,8 @@ impl ConditionalWrite {
                 true
             }
             Self::Changed => false,
+            #[cfg(windows)]
+            Self::ConfigUnconfirmed(_) | Self::ConfigEdited => false,
         }
     }
 }
@@ -2529,31 +2648,42 @@ impl FilePublication {
 pub(crate) fn atomic_create_if_absent(
     path: &Path,
     source: &Path,
+    created: impl FnOnce(&Path),
 ) -> anyhow::Result<FilePublication> {
-    atomic_create_if_absent_with_sync(path, source, sync_parent_directory)
+    atomic_create_if_absent_with_sync(path, source, created, sync_parent_directory)
 }
 
 pub(crate) fn atomic_create_if_absent_with_sync(
     path: &Path,
     source: &Path,
+    created: impl FnOnce(&Path),
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<FilePublication> {
-    let temporary = temporary_path(path);
-    let mut output = create_private_file(&temporary)?;
-    let result = (|| -> anyhow::Result<FilePublication> {
-        std::io::copy(&mut fs::File::open(source)?, &mut output)?;
-        output.sync_all()?;
-        drop(output);
-        #[cfg(windows)]
-        move_if_absent(&temporary, path)?;
-        #[cfg(target_os = "macos")]
-        rollout_exchange::publish_if_absent(&temporary, path)?;
-        #[cfg(not(any(windows, target_os = "macos")))]
-        fs::hard_link(&temporary, path)?;
-        Ok(FilePublication::from_directory_sync(sync_directory(path)))
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
+    let (temporary, output) = stage_file(path, Some(created), |output| {
+        std::io::copy(&mut fs::File::open(source)?, output)?;
+        Ok(())
+    })?;
+    #[cfg(windows)]
+    let published = move_if_absent(&temporary, path);
+    #[cfg(target_os = "macos")]
+    let published = rollout_exchange::publish_if_absent(&temporary, path);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let published = fs::hard_link(&temporary, path).map_err(anyhow::Error::from);
+    if let Err(error) = published {
+        return Err(stage_error(
+            error,
+            &temporary,
+            discard_unpublished(&output, &temporary),
+        ));
+    }
+    // A successful Windows move consumes the original name. A new file
+    // appearing under that name belongs to someone else.
+    #[cfg(not(windows))]
+    if let Err(error) = discard_unpublished(&output, &temporary) {
+        tracing::warn!(%error, path = %temporary.display(), "历史库已发布，但暂存文件清理失败");
+    }
+    drop(output);
+    Ok(FilePublication::from_directory_sync(sync_directory(path)))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2576,6 +2706,7 @@ fn move_if_absent(source: &Path, target: &Path) -> anyhow::Result<()> {
 /// Undo a first publication without deleting updates made by another writer.
 pub(crate) fn remove_created_file_if_unchanged(
     path: &Path,
+    _retired: impl FnOnce(&Path),
     unchanged: impl Fn(&Path) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
     #[cfg(windows)]
@@ -2610,8 +2741,14 @@ pub(crate) fn remove_created_file_if_unchanged(
     #[cfg(not(target_os = "macos"))]
     let discarded = (|| -> anyhow::Result<bool> {
         #[cfg(windows)]
-        let _displaced = open_windows_without_writers(&displaced)?;
+        let pinned = open_windows_temp_with_retry(&displaced, true)?;
         if fs::symlink_metadata(&displaced)?.is_file() && unchanged(&displaced)? {
+            #[cfg(windows)]
+            {
+                mark_windows_temp_for_deletion(&pinned)?;
+                _retired(&displaced);
+            }
+            #[cfg(not(windows))]
             fs::remove_file(&displaced)?;
             Ok(true)
         } else {
@@ -2720,8 +2857,8 @@ pub(crate) fn conditional_write_with(
     replacement: FileCheck<'_>,
     write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
 ) -> anyhow::Result<ConditionalWrite> {
-    let staged = write_temporary_with(path, write)?;
-    conditional_publish(path, staged, expected, replacement)
+    let staged = write_private_temporary(path, write)?;
+    conditional_publish(path, staged, expected, replacement, |_| {})
 }
 
 pub(crate) fn conditional_publish(
@@ -2729,24 +2866,29 @@ pub(crate) fn conditional_publish(
     staged: PathBuf,
     expected: FileCheck<'_>,
     replacement: FileCheck<'_>,
+    _retired: impl FnOnce(&Path),
 ) -> anyhow::Result<ConditionalWrite> {
     #[cfg(windows)]
     {
-        let written = conditional_replace_windows(
-            path,
-            &staged,
-            expected,
-            replacement,
-            replace_with_backup_windows,
-        )?;
-        Ok(if written {
-            ConditionalWrite::Written {
-                retained: None,
-                publication: FilePublication::Synced,
-            }
-        } else {
-            ConditionalWrite::Changed
-        })
+        // ReplaceFileW gives the displaced file a different name from the
+        // incoming stage. Only watch it after successful disposal, never
+        // when it was deliberately kept for conflict recovery.
+        let mut displaced = None;
+        let outcome =
+            conditional_replace_windows(path, &staged, expected, replacement, |source, target| {
+                let backup = replace_with_backup_windows(source, target)?;
+                displaced = Some(backup.clone());
+                Ok(backup)
+            })?;
+        if let Some(path) = displaced.filter(|_| {
+            matches!(
+                outcome,
+                ConditionalWrite::Written { retained: None, .. } | ConditionalWrite::Changed
+            )
+        }) {
+            _retired(&path);
+        }
+        Ok(outcome)
     }
     #[cfg(not(windows))]
     {
@@ -2786,6 +2928,124 @@ fn locked_windows_file_if_unchanged(path: &Path, expected: FileCheck<'_>) -> Opt
     expected.matches(&file).ok()?.then_some(file)
 }
 
+// The path returned by ReplaceFileW is only a name. Re-open the displaced
+// file without following reparse points, exclude renames/writers, and delete
+// through the very same handle whose contents we verified.
+#[cfg(windows)]
+fn open_windows_temp(path: &Path, allow_delete: bool) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_READ,
+    };
+    let access = if allow_delete {
+        FILE_GENERIC_READ | DELETE
+    } else {
+        FILE_GENERIC_READ
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "换出的路径不是普通文件",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_windows_temp_with_retry(path: &Path, allow_delete: bool) -> std::io::Result<fs::File> {
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    let mut delays = [5, 15, 40, 100, 200].into_iter();
+    loop {
+        match open_windows_temp(path, allow_delete) {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION]
+                    .iter()
+                    .any(|code| error.raw_os_error() == Some(code.0 as i32)) =>
+            {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_checked_windows_temp(path: &Path, expected: FileCheck<'_>) -> std::io::Result<bool> {
+    let file = open_windows_temp_with_retry(path, true)?;
+    if !expected.matches(&file)? {
+        return Ok(false);
+    }
+    mark_windows_temp_for_deletion(&file)?;
+    // A legacy filesystem may defer unlinking until the final reader closes.
+    // The name may already have a new owner; never re-open it after success.
+    drop(file);
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn mark_windows_temp_for_deletion(file: &fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+        },
+        Storage::FileSystem::{
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+            FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        },
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+        ),
+    };
+    // SAFETY: the borrowed File keeps the handle open for both synchronous
+    // calls. Each pointer and size match the corresponding Windows class.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    if let Err(error) = result {
+        if ![
+            ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+        ]
+        .iter()
+        .any(|code| code.to_hresult() == error.code())
+        {
+            return Err(error.into());
+        }
+        let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                std::ptr::from_ref(&legacy).cast(),
+                std::mem::size_of_val(&legacy) as u32,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn conditional_replace_windows(
     path: &Path,
@@ -2793,47 +3053,173 @@ fn conditional_replace_windows(
     expected: FileCheck<'_>,
     bytes: FileCheck<'_>,
     mut replace: impl FnMut(&Path, &Path) -> anyhow::Result<PathBuf>,
-) -> anyhow::Result<bool> {
-    let Some(_original) = locked_windows_file_if_unchanged(path, expected) else {
-        let _ = fs::remove_file(staged);
-        return Ok(false);
+) -> anyhow::Result<ConditionalWrite> {
+    let discard_stage = || -> anyhow::Result<()> {
+        match remove_checked_windows_temp(staged, bytes) {
+            Ok(true) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(false) => anyhow::bail!("暂存文件已被其他写入修改，已保留：{}", staged.display()),
+            Err(e) => anyhow::bail!("无法清理暂存文件 {}：{e}", staged.display()),
+        }
+    };
+    let Some(original) = locked_windows_file_if_unchanged(path, expected) else {
+        discard_stage()?;
+        return Ok(ConditionalWrite::Changed);
     };
     let backup = match replace(staged, path) {
         Ok(backup) => backup,
         Err(error) => {
-            let _ = fs::remove_file(staged);
+            if let Err(cleanup) = discard_stage() {
+                anyhow::bail!("替换失败：{error}；{cleanup}");
+            }
             return Err(error);
         }
     };
-    // The original handle excludes writers, but its path can still be replaced.
-    // Check the file ReplaceFileW actually displaced before deleting its backup.
-    if let Some(_displaced) = locked_windows_file_if_unchanged(&backup, expected) {
-        let _ = fs::remove_file(backup);
-        return Ok(true);
+    // Keep the original read handle until we identify the displaced file.
+    // A different file can still have been renamed into its place.
+    if matches!(bytes, FileCheck::Sha256(_)) {
+        drop(original);
     }
+    finish_windows_replacement(path, backup, expected, bytes, replace)
+}
 
-    let Some(_published) = locked_windows_file_if_unchanged(path, bytes) else {
+#[cfg(all(windows, test))]
+pub(crate) fn write_with_config_hook(
+    path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+    after_replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<ConditionalWrite> {
+    let mut hook = Some(after_replace);
+    conditional_replace_windows(
+        path,
+        &write_temporary(path, bytes)?,
+        FileCheck::Bytes(expected),
+        FileCheck::Bytes(bytes),
+        |source, target| {
+            let hook = hook.take().expect("must not republish over an edit");
+            let backup = replace_with_backup_windows(source, target)?;
+            hook(target, &backup)?;
+            Ok(backup)
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn open_replaced_config(path: &Path) -> std::io::Result<fs::File> {
+    open_windows_temp_with_retry(path, false)
+}
+
+#[cfg(windows)]
+fn config_may_still_match(path: &Path, content: &[u8]) -> bool {
+    match open_replaced_config(path).and_then(|file| FileCheck::Bytes(content).matches(&file)) {
+        Ok(matches) => matches,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(windows)]
+fn finish_windows_replacement(
+    path: &Path,
+    backup: PathBuf,
+    expected: FileCheck<'_>,
+    bytes: FileCheck<'_>,
+    replace: impl FnMut(&Path, &Path) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<ConditionalWrite> {
+    let unconfirmed = |error: std::io::Error| {
+        tracing::warn!(backup = ?backup.file_name(), code = error.raw_os_error(), "配置已替换，核对未完成");
+        ConditionalWrite::ConfigUnconfirmed(format!(
+            "配置替换后未能完成核对（{error}）。请检查当前配置和换出文件 {}。",
+            backup.display()
+        ))
+    };
+    // Pin the verified config until cleanup completes. An unverified backup
+    // may be somebody else's concurrent edit. Never discard it on a guess.
+    // Rollouts have a separate streamed verification and need no second read.
+    let live = if matches!(bytes, FileCheck::Bytes(_)) {
+        match open_replaced_config(path)
+            .and_then(|file| bytes.matches(&file).map(|same| same.then_some(file)))
+        {
+            Ok(Some(file)) => Some(file),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Ok(unconfirmed(error));
+            }
+            result => {
+                return match remove_checked_windows_temp(&backup, expected) {
+                    Ok(true) if result.is_ok() => Ok(ConditionalWrite::ConfigEdited),
+                    Ok(true) => Ok(ConditionalWrite::Changed),
+                    _ => Err(EditedConfigWithBackup(backup).into()),
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let restore = || {
+        drop(live);
+        let result = restore_windows_conflict(path, &backup, bytes, replace);
+        if let (FileCheck::Bytes(config), Err(error)) = (bytes, &result) {
+            if config_may_still_match(path, config) {
+                tracing::warn!(backup = ?backup.file_name(), "配置已替换，未能恢复并发修改");
+                return Ok(ConditionalWrite::ConfigUnconfirmed(error.to_string()));
+            }
+        }
+        result
+    };
+    let retained = match remove_checked_windows_temp(&backup, expected) {
+        Ok(true) => None,
+        Ok(false) => return restore(),
+        Err(error) => {
+            match open_windows_temp(&backup, false).and_then(|file| expected.matches(&file)) {
+                Ok(true) => {}
+                Ok(false) => return restore(),
+                Err(e) if matches!(bytes, FileCheck::Bytes(_)) => return Ok(unconfirmed(e)),
+                Err(_) => anyhow::bail!(
+                    "无法核对换出的文件 {}，已停止清理：{error}",
+                    backup.display()
+                ),
+            }
+            tracing::warn!(%error, backup = ?backup.file_name(), "文件已写入，但旧文件仍被占用");
+            Some(backup)
+        }
+    };
+    Ok(ConditionalWrite::Written {
+        retained,
+        publication: FilePublication::Synced,
+    })
+}
+
+#[cfg(windows)]
+fn restore_windows_conflict(
+    path: &Path,
+    backup: &Path,
+    bytes: FileCheck<'_>,
+    mut replace: impl FnMut(&Path, &Path) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<ConditionalWrite> {
+    let Some(published) = locked_windows_file_if_unchanged(path, bytes) else {
         anyhow::bail!(
             "会话在替换期间发生变化，已保留当前文件。换出的文件保留在 {}。",
             backup.display()
         );
     };
-    let displaced = replace(&backup, path).map_err(|error| {
+    let displaced = replace(backup, path).map_err(|error| {
         anyhow::anyhow!(
             "恢复并发写入失败（{error}）。换出的文件备份路径为 {}。",
             backup.display()
         )
     })?;
-    // The restore can race another rename as well. Its backup may contain an
-    // external edit to the candidate. Retain it if it is anything other than ours.
-    if let Some(_candidate) = locked_windows_file_if_unchanged(&displaced, bytes) {
-        let _ = fs::remove_file(displaced);
-        return Ok(false);
+    drop(published);
+    match remove_checked_windows_temp(&displaced, bytes) {
+        Ok(true) => Ok(ConditionalWrite::Changed),
+        Ok(false) => anyhow::bail!(
+            "会话已恢复到原路径，另一份并发修改保留在 {}。",
+            displaced.display()
+        ),
+        Err(e) => anyhow::bail!(
+            "会话已恢复，但无法清理换出的文件 {}：{e}",
+            displaced.display()
+        ),
     }
-    anyhow::bail!(
-        "会话已恢复到原路径，另一份并发修改保留在 {}。",
-        displaced.display()
-    )
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
@@ -2845,22 +3231,107 @@ fn temporary_path(path: &Path) -> PathBuf {
 }
 
 fn write_temporary(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    write_temporary_with(path, |file| Ok(file.write_all(bytes)?))
+    write_private_temporary(path, |file| Ok(file.write_all(bytes)?))
+}
+
+fn write_private_temporary(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
+    stage_file(path, None::<fn(&Path)>, write).map(|(path, _)| path)
 }
 
 pub(crate) fn write_temporary_with(
     path: &Path,
+    created: impl FnOnce(&Path),
     write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
+    stage_file(path, Some(created), write).map(|(path, _)| path)
+}
+
+fn stage_file(
+    path: &Path,
+    repair_stage: Option<impl FnOnce(&Path)>,
+    write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<(PathBuf, fs::File)> {
     let temporary = temporary_path(path);
+    #[cfg(windows)]
+    let mut file = if repair_stage.is_some() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .access_mode((FILE_GENERIC_WRITE | DELETE).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .open(&temporary)?
+    } else {
+        // Keep the access and sharing mode of ordinary app/config writes.
+        create_private_file(&temporary)?
+    };
+    #[cfg(not(windows))]
     let mut file = create_private_file(&temporary)?;
-    let staged = write(&mut file).and_then(|()| Ok(file.sync_all()?));
-    drop(file);
-    if let Err(error) = staged {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
+    #[cfg(windows)]
+    let tracked = repair_stage.is_some();
+    if let Some(created) = repair_stage {
+        created(&temporary);
     }
-    Ok(temporary)
+    if let Err(error) = write(&mut file).and_then(|()| Ok(file.sync_all()?)) {
+        #[cfg(windows)]
+        if !tracked {
+            drop(file);
+            return Err(stage_error(error, &temporary, fs::remove_file(&temporary)));
+        }
+        return Err(stage_error(
+            error,
+            &temporary,
+            discard_unpublished(&file, &temporary),
+        ));
+    }
+    Ok((temporary, file))
+}
+
+fn stage_error(
+    error: anyhow::Error,
+    temporary: &Path,
+    cleanup: std::io::Result<()>,
+) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => {
+            let detail = format!(
+                "{error:#}；无法清理暂存文件 {}：{cleanup}",
+                temporary.display()
+            );
+            error.context(detail)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn discard_unpublished(file: &fs::File, _path: &Path) -> std::io::Result<()> {
+    // A partial write has no trustworthy digest. Delete using the original
+    // handle, without reopening a name that may now refer to another file.
+    mark_windows_temp_for_deletion(file)
+}
+
+#[cfg(not(windows))]
+fn discard_unpublished(file: &fs::File, path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original = file.metadata()?;
+        let current = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(std::io::Error::other("暂存路径已被替换，已保留当前文件"));
+        }
+    }
+    fs::remove_file(path)
 }
 
 fn publish_temporary(temporary: &Path, path: &Path) -> anyhow::Result<FilePublication> {
@@ -3300,7 +3771,7 @@ mod tests {
                 .map(|source| {
                     scope.spawn(|| {
                         start.wait();
-                        atomic_create_if_absent(&target, source).is_ok()
+                        atomic_create_if_absent(&target, source, |_| {}).is_ok()
                     })
                 })
                 .collect::<Vec<_>>()
@@ -3323,14 +3794,18 @@ mod tests {
         let renamed = temp.path().join("renamed.sqlite");
         fs::write(&published, b"published history").unwrap();
         let first_check = std::cell::Cell::new(true);
-        let error = remove_created_file_if_unchanged(&published, |path| {
-            let unchanged = fs::read(path)? == b"published history";
-            if first_check.replace(false) {
-                fs::rename(path, &renamed)?;
-                fs::write(path, b"external history")?;
-            }
-            Ok(unchanged)
-        })
+        let error = remove_created_file_if_unchanged(
+            &published,
+            |_| {},
+            |path| {
+                let unchanged = fs::read(path)? == b"published history";
+                if first_check.replace(false) {
+                    fs::rename(path, &renamed)?;
+                    fs::write(path, b"external history")?;
+                }
+                Ok(unchanged)
+            },
+        )
         .unwrap_err();
         assert!(error.to_string().contains("已保留当前文件"));
         assert_eq!(fs::read(&published).unwrap(), b"external history");
@@ -4183,7 +4658,9 @@ mod tests {
             fetched_at: Some(42),
             ..Default::default()
         };
-        store.save_official_account_quota(&saved.id, quota).unwrap();
+        store
+            .save_official_account_quota(&saved, quota, false)
+            .unwrap();
 
         let refreshed = store
             .save_refreshed_official_account(&saved.id, &stale_refresh_result)
@@ -4281,6 +4758,13 @@ mod tests {
                         calculation_version: 0,
                     },
                     QuotaEstimate {
+                        window_seconds: 18_000,
+                        reset_at: 150,
+                        estimated_total_microusd: 150,
+                        estimated_at: 1,
+                        calculation_version: 1,
+                    },
+                    QuotaEstimate {
                         window_seconds: 604_800,
                         reset_at: 200,
                         estimated_total_microusd: 200,
@@ -4303,8 +4787,43 @@ mod tests {
             estimates[0].calculation_version,
             CURRENT_QUOTA_ESTIMATE_CALCULATION_VERSION
         );
-        let persisted = fs::read_to_string(root.join("connections.json")).unwrap();
-        assert!(!persisted.contains("\"calculationVersion\":0"));
+        let persisted = load_state_files(&root).unwrap();
+        assert_eq!(persisted.official_accounts[0].quota.estimates, estimates);
+    }
+
+    #[test]
+    fn newer_v1_duplicate_does_not_evict_a_valid_v2_estimate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = Store::open(root.clone()).unwrap();
+        let current = QuotaEstimate {
+            window_seconds: 18_000,
+            reset_at: 200,
+            estimated_total_microusd: 100,
+            estimated_at: 10,
+            calculation_version: CURRENT_QUOTA_ESTIMATE_CALCULATION_VERSION,
+        };
+        store
+            .update(|state| {
+                let mut first =
+                    identified_official_account("shared", "same", "test@example.test", "first");
+                first.id = "a".into();
+                first.quota.estimates = vec![current.clone()];
+                let mut second = first.clone();
+                second.id = "b".into();
+                second.quota.estimates = vec![QuotaEstimate {
+                    estimated_at: 20,
+                    calculation_version: 1,
+                    ..current.clone()
+                }];
+                state.official_accounts = vec![first, second];
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let state = Store::open(root).unwrap().snapshot().unwrap();
+        assert_eq!(state.official_accounts.len(), 1);
+        assert_eq!(state.official_accounts[0].quota.estimates, vec![current]);
     }
 
     #[test]
@@ -5296,6 +5815,16 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn assert_no_pending_windows_names(live: &Path) {
+        // These tests exercise individual replacements without the batch
+        // boundary that normally checks for delayed Windows directory names.
+        assert_eq!(
+            crate::provider_sync::wait_for_windows_repair_cleanup([live]).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_partial_replacement_restores_only_a_missing_original() {
         let temp = tempfile::tempdir().unwrap();
@@ -5306,12 +5835,16 @@ mod tests {
         });
         assert!(failure.is_err());
         assert_eq!(fs::read(&live).unwrap(), b"original");
+        let mut restored_from = PathBuf::new();
         let failure = replace_existing_windows(&live, |backup| {
+            restored_from = backup.to_owned();
             fs::rename(&live, backup)?;
             Err(std::io::Error::from_raw_os_error(1177).into())
         });
         assert!(failure.is_err());
         assert_eq!(fs::read(&live).unwrap(), b"original");
+        assert!(!restored_from.try_exists().unwrap());
+        assert_no_pending_windows_names(&live);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
         let mut saved_backup = PathBuf::new();
         let failure = replace_existing_windows(&live, |backup| {
@@ -5335,7 +5868,371 @@ mod tests {
                 .written()
         );
         assert_eq!(fs::read(&live).unwrap(), b"updated");
+        assert_no_pending_windows_names(&live);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn history_rollback_tracks_and_pins_the_verified_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("history.sqlite");
+        fs::write(&live, b"published").unwrap();
+        let mut names = Vec::new();
+        remove_created_file_if_unchanged(
+            &live,
+            |path| names.push(path.to_owned()),
+            |path| {
+                let matches = fs::read(path)? == b"published";
+                if path != live {
+                    assert!(fs::rename(path, temp.path().join("other")).is_err());
+                }
+                Ok(matches)
+            },
+        )
+        .unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(!live.try_exists().unwrap());
+        assert_eq!(
+            crate::provider_sync::wait_for_windows_repair_cleanup(
+                names.iter().map(PathBuf::as_path)
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn successful_replacement_registers_the_displaced_name_as_well_as_the_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        fs::write(&live, b"old").unwrap();
+        let mut names = Vec::new();
+        let staged = write_temporary_with(
+            &live,
+            |path| names.push(path.to_owned()),
+            |out| Ok(out.write_all(b"new")?),
+        )
+        .unwrap();
+        let written = conditional_publish(
+            &live,
+            staged,
+            FileCheck::Bytes(b"old"),
+            FileCheck::Bytes(b"new"),
+            |path| names.push(path.to_owned()),
+        )
+        .unwrap();
+        assert!(written.written());
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        assert_eq!(fs::read(&live).unwrap(), b"new");
+        assert_eq!(
+            crate::provider_sync::wait_for_windows_repair_cleanup(
+                names.iter().map(PathBuf::as_path)
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_stage_cleans_only_the_handle_it_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        fs::write(&live, b"current").unwrap();
+        let moved = temp.path().join("moved");
+        let mut name = PathBuf::new();
+        let error = write_temporary_with(
+            &live,
+            |path| name = path.to_owned(),
+            |output| {
+                output.write_all(b"partial")?;
+                let staged = fs::read_dir(temp.path())?
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                    .unwrap();
+                fs::rename(&staged, &moved)?;
+                fs::write(&staged, b"external")?;
+                anyhow::bail!("injected write failure")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(fs::read(&live).unwrap(), b"current");
+        assert_eq!(fs::read(&name).unwrap(), b"external");
+        assert!(!moved.try_exists().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_stage_reports_both_write_and_cleanup_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        let error = write_temporary_with(
+            &live,
+            |_| {},
+            |output| {
+                output.write_all(b"partial")?;
+                let mut permissions = output.metadata()?.permissions();
+                permissions.set_readonly(true);
+                output.set_permissions(permissions)?;
+                anyhow::bail!("injected write failure")
+            },
+        )
+        .unwrap_err();
+        let paths = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1, "{error}");
+        let detail = error.to_string();
+        assert!(detail.contains("injected write failure"), "{detail}");
+        assert!(detail.contains("无法清理暂存文件"), "{detail}");
+        assert!(detail.contains(&paths[0].display().to_string()), "{detail}");
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"partial");
+        assert!(!live.exists());
+        temp.close().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_rejects_a_non_file_without_attempting_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        let directory = temp.path().join("unexpected.tmp");
+        fs::create_dir(&directory).unwrap();
+        fs::write(&live, b"original").unwrap();
+        let mut calls = 0;
+        let result = conditional_replace_windows(
+            &live,
+            &write_temporary(&live, b"next").unwrap(),
+            FileCheck::Bytes(b"original"),
+            FileCheck::Bytes(b"next"),
+            |_, _| {
+                calls += 1;
+                Ok(directory.clone())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("unexpected.tmp"));
+        assert_eq!(calls, 1);
+        assert!(directory.is_dir());
+        assert_eq!(fs::read(&live).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_waits_for_a_short_sharing_conflict_and_never_republishes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        fs::write(&live, b"original").unwrap();
+        let mut calls = 0;
+        let mut reader = None;
+        let outcome = conditional_replace_windows(
+            &live,
+            &write_temporary(&live, b"next").unwrap(),
+            FileCheck::Bytes(b"original"),
+            FileCheck::Bytes(b"next"),
+            |source, target| {
+                calls += 1;
+                let old = replace_with_backup_windows(source, target)?;
+                let held = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ.0)
+                    .open(&old)?;
+                reader = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    drop(held);
+                }));
+                Ok(old)
+            },
+        )
+        .unwrap();
+        reader.unwrap().join().unwrap();
+        assert!(matches!(
+            outcome,
+            ConditionalWrite::Written { retained: None, .. }
+        ));
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(&live).unwrap(), b"next");
+        assert_no_pending_windows_names(&live);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_and_exclusively_locked_configs_have_distinct_publication_outcomes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for missing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            fs::write(&config, b"before").unwrap();
+            let stage = write_temporary(&config, b"after").unwrap();
+            let backup = replace_with_backup_windows(&stage, &config).unwrap();
+            let _lock = if missing {
+                fs::rename(&config, dir.path().join("moved")).unwrap();
+                None
+            } else {
+                Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&config)
+                        .unwrap(),
+                )
+            };
+            let result = finish_windows_replacement(
+                &config,
+                backup.clone(),
+                FileCheck::Bytes(b"before"),
+                FileCheck::Bytes(b"after"),
+                |_, _| panic!("must not publish again"),
+            );
+            if missing {
+                assert!(!backup.exists());
+                assert!(matches!(result, Ok(ConditionalWrite::Changed)));
+                assert_eq!(fs::read(dir.path().join("moved")).unwrap(), b"after");
+            } else {
+                assert!(
+                    matches!(result, Ok(ConditionalWrite::ConfigUnconfirmed(ref message))
+                    if message.contains(&backup.display().to_string()))
+                );
+                assert_eq!(fs::read(&backup).unwrap(), b"before");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_backup_cannot_prove_the_displaced_file_was_ours() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(&config, b"before").unwrap();
+        let stage = write_temporary(&config, b"after").unwrap();
+        let backup = replace_with_backup_windows(&stage, &config).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&backup)
+            .unwrap();
+        let finish = || {
+            finish_windows_replacement(
+                &config,
+                backup.clone(),
+                FileCheck::Bytes(b"before"),
+                FileCheck::Bytes(b"after"),
+                |_, _| panic!("never publish twice"),
+            )
+        };
+        assert!(
+            matches!(finish().unwrap(), ConditionalWrite::ConfigUnconfirmed(ref message)
+            if message.contains(&backup.display().to_string()))
+        );
+        fs::write(&config, b"external").unwrap();
+        assert!(finish().is_err());
+        assert_eq!(fs::read(&config).unwrap(), b"external");
+        drop(lock);
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+            .open(&backup)
+            .unwrap();
+        assert!(finish().is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"before");
+        drop(reader);
+        assert!(matches!(finish().unwrap(), ConditionalWrite::ConfigEdited));
+        assert_eq!(fs::read(&config).unwrap(), b"external");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recreated_config_with_locked_displaced_edit_is_never_confirmed_or_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        for sharing in [0, FILE_SHARE_READ.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let first = dir.path().join("original");
+            fs::write(&path, b"before").unwrap();
+            let mut displaced = None;
+            let result = conditional_replace_windows(
+                &path,
+                &write_temporary(&path, b"after").unwrap(),
+                FileCheck::Bytes(b"before"),
+                FileCheck::Bytes(b"after"),
+                |stage, target| {
+                    if displaced.is_some() {
+                        return replace_with_backup_windows(stage, target);
+                    }
+                    fs::rename(target, &first)?;
+                    fs::write(target, b"external edit")?;
+                    let backup = replace_with_backup_windows(stage, target)?;
+                    let held = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(sharing)
+                        .open(&backup)?;
+                    displaced = Some((backup.clone(), held));
+                    Ok(backup)
+                },
+            )
+            .unwrap();
+            let (backup, lock) = displaced.unwrap();
+            assert!(!result.written());
+            assert!(
+                matches!(result, ConditionalWrite::ConfigUnconfirmed(ref message)
+            if message.contains(&backup.display().to_string()))
+            );
+            drop(lock);
+            assert_eq!(fs::read(backup).unwrap(), b"external edit");
+            assert_eq!(fs::read(path).unwrap(), b"after");
+            assert_eq!(fs::read(first).unwrap(), b"before");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_reports_a_persistent_blocker_and_preserves_external_edits() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("rollout.jsonl");
+        fs::write(&live, b"original").unwrap();
+        let mut reader = None;
+        let result = conditional_replace_windows(
+            &live,
+            &write_temporary(&live, b"next").unwrap(),
+            FileCheck::Bytes(b"original"),
+            FileCheck::Bytes(b"next"),
+            |source, target| {
+                let old = replace_with_backup_windows(source, target)?;
+                reader = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ.0)
+                        .open(&old)?,
+                );
+                Ok(old)
+            },
+        )
+        .unwrap();
+        let ConditionalWrite::Written {
+            retained: Some(old),
+            ..
+        } = result
+        else {
+            panic!("missing retained path")
+        };
+        assert_eq!(fs::read(&live).unwrap(), b"next");
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        drop(reader);
+        fs::write(&old, b"external").unwrap();
+        assert!(!remove_checked_windows_temp(&old, FileCheck::Bytes(b"original")).unwrap());
+        assert_eq!(fs::read(&old).unwrap(), b"external");
     }
 
     #[cfg(windows)]
@@ -5368,6 +6265,7 @@ mod tests {
             assert_eq!(calls, 2);
             assert_eq!(fs::read(&previous).unwrap(), b"original");
             assert_eq!(fs::read(&live).unwrap(), b"external edit");
+            assert_no_pending_windows_names(&live);
             if edit_during_restore {
                 let error = result.unwrap_err().to_string();
                 let backup = fs::read_dir(temp.path())
@@ -5377,7 +6275,7 @@ mod tests {
                     .unwrap();
                 assert!(error.contains(&backup.display().to_string()));
             } else {
-                assert!(!result.unwrap());
+                assert!(!result.unwrap().written());
                 assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
             }
         }

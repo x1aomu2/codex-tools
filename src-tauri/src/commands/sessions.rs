@@ -18,11 +18,11 @@ const MAX_SESSION_QUERY_CHARS: usize = 256;
 /// 不能缓存此判断：Codex 可能在 rollout 与 SQLite 两次写入之间重新启动，或
 /// 激活操作已切换到其他连接。修复引擎会在每一次实际写入之前调用它。
 fn may_write_now(
-    running: &impl Fn() -> bool,
+    running: &impl Fn() -> Result<bool, AppError>,
     home: &std::path::Path,
     expected: &str,
 ) -> Result<bool, AppError> {
-    if running() {
+    if running()? {
         return Ok(false);
     }
     Ok(provider_sync::configured_provider(home) == expected)
@@ -41,7 +41,7 @@ pub(crate) async fn repair_home_with_paths(
 ) -> Result<(RepairResult, Vec<PathBuf>), AppError> {
     let configured_app = store.codex_app_setting()?;
     let running = codex_running_check(configured_app.as_deref());
-    ensure_codex_stopped_if(running())?;
+    ensure_codex_stopped_if(running()?)?;
     let expected_configured_provider = provider_sync::configured_provider(&home);
     tokio::task::spawn_blocking(move || {
         provider_sync::repair_with_guard_with_paths_for_app(
@@ -93,7 +93,7 @@ pub(crate) async fn repair_home_after_activation_with_commit(
         }
     };
     let running = codex_running_check(configured_app.as_deref());
-    if let Err(error) = ensure_codex_stopped_if(running()) {
+    if let Err(error) = running().and_then(ensure_codex_stopped_if) {
         return (
             RepairResult {
                 target_provider,
@@ -105,6 +105,7 @@ pub(crate) async fn repair_home_after_activation_with_commit(
     }
     let expected_configured_provider = provider_sync::configured_provider(&home);
     let repair_target = target_provider.clone();
+    let notice_home = home.clone();
     let result = tokio::task::spawn_blocking(move || {
         provider_sync::repair_after_connection_switch_with_commit(
             &home,
@@ -119,7 +120,10 @@ pub(crate) async fn repair_home_after_activation_with_commit(
     .map_err(|error| AppError::Internal(error.to_string()))
     .and_then(|result| result);
     match result {
-        Ok((result, affected_paths)) => (result, affected_paths),
+        Ok((result, affected_paths)) => {
+            store.record_repair_notice(notice_home, &result);
+            (result, affected_paths)
+        }
         Err(error) => (
             RepairResult {
                 target_provider,
@@ -134,7 +138,20 @@ pub(crate) async fn repair_home_after_activation_with_commit(
 #[tauri::command]
 #[tracing::instrument(name = "sessions_scan", skip_all)]
 pub(crate) async fn sessions_scan(store: State<'_, Store>) -> Result<RepairScan, AppError> {
-    let result = scan_home(codex::home(&store.codex_home_setting()?)).await;
+    let home = codex::home(&store.codex_home_setting()?);
+    let result = scan_home(home.clone()).await.map(|mut scan| {
+        if let Some(notice) = store.repair_notice(&home) {
+            // The sessions page displays only the first warning. Preserve
+            // any current scan error alongside the previous repair notice.
+            if let Some(first) = scan.warnings.first_mut() {
+                first.push('；');
+                first.push_str(&notice);
+            } else {
+                scan.warnings.push(notice);
+            }
+        }
+        scan
+    });
     match &result {
         Ok(scan) => tracing::info!(
             operation = "sessions_scan",
@@ -159,6 +176,7 @@ pub(crate) async fn sessions_repair(
     let result = repair_home_with_paths(&store, home.clone(), target_provider).await;
     match result {
         Ok((repair, affected_paths)) => {
+            store.record_repair_notice(home.clone(), &repair);
             if let Err(error) = index.refresh_paths(&home, &affected_paths) {
                 index.invalidate();
                 let _ = error;
@@ -486,10 +504,36 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn successful_background_repair_notices_follow_only_the_matching_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("store")).unwrap();
+        let home = temp.path().join("synthetic");
+        let mut repair = RepairResult {
+            warnings: vec!["first warning".into(), "second warning".into()],
+            repair_complete: true,
+            ..Default::default()
+        };
+        store.clone().record_repair_notice(home.clone(), &repair);
+        let text = store.repair_notice(&home).unwrap();
+        assert!(text.contains("first warning") && text.contains("second warning"));
+        assert_eq!(store.repair_notice(temp.path()), None);
+        assert_eq!(repair.warnings.len(), 2);
+        repair.warnings.clear();
+        repair.repair_complete = false;
+        store.record_repair_notice(home.clone(), &repair);
+        assert_eq!(store.repair_notice(&home), Some(text));
+        repair.repair_complete = true;
+        store.record_repair_notice(home.clone(), &repair);
+        assert_eq!(store.repair_notice(&home), None);
+    }
+
+    #[test]
     fn repair_guard_rechecks_the_process_and_current_provider_at_each_write() {
         let temp = tempfile::tempdir().unwrap();
         let running = std::cell::Cell::new(false);
-        let check = || running.get();
+        let check = || Ok(running.get());
+        let unknown = || Err(AppError::Internal("process query failed".into()));
+        assert!(may_write_now(&unknown, temp.path(), "openai").is_err());
         assert!(may_write_now(&check, temp.path(), "openai").unwrap());
         running.set(true);
         assert!(!may_write_now(&check, temp.path(), "openai").unwrap());

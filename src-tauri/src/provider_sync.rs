@@ -3,9 +3,10 @@ use crate::{
     platform,
     storage::{
         ConditionalWrite, FileCheck, UnfinishedFilePublication, atomic_write, conditional_publish,
-        conditional_write_with, sha256_reader, write_temporary_with,
+        sha256_reader, write_temporary_with,
     },
 };
+use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,45 @@ fn repair_worker_count(file_count: usize, available_parallelism: usize) -> usize
     file_count
         .min(available_parallelism.max(1))
         .min(MAX_REPAIR_WORKERS)
+}
+
+// Only independent work belongs here. The live replacements, activation
+// guard and database writes stay ordered on the calling thread.
+fn map_repair_files<T: Sync, R: Send>(
+    files: &[T],
+    workers: usize,
+    work: impl Fn(usize, &T) -> anyhow::Result<R> + Sync,
+) -> anyhow::Result<Vec<R>> {
+    let run = |first: usize, chunk: &[T]| {
+        chunk
+            .iter()
+            .enumerate()
+            .map(|(i, file)| work(first + i, file))
+            .collect::<anyhow::Result<Vec<_>>>()
+    };
+    if workers <= 1 || files.len() <= 1 {
+        return run(0, files);
+    }
+    let size = files.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (i, chunk) in files.chunks(size).enumerate() {
+            jobs.push(
+                std::thread::Builder::new().spawn_scoped(scope, move || run(i * size, chunk))?,
+            );
+        }
+        let mut result = Ok(Vec::with_capacity(files.len()));
+        for job in jobs {
+            let batch = job
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("会话文件处理线程异常")));
+            result = result.and_then(|mut values| {
+                values.extend(batch?);
+                Ok(values)
+            });
+        }
+        result
+    })
 }
 
 /// 修复引擎唯一接受的路由目标。两个变体都表示清除会话模型覆盖，让 Codex
@@ -101,6 +141,32 @@ struct ScopeFacts {
     roots: HashMap<String, bool>,
     parents: HashMap<String, String>,
     rollout_ids: Vec<(PathBuf, String)>,
+    // Only strict repair collects these. A legacy threads row or a rollout
+    // without source information must never undo an explicit exclusion.
+    catalog_roots: HashSet<String>,
+    excluded: HashSet<String>,
+}
+
+impl ScopeFacts {
+    fn record_source(
+        &mut self,
+        id: &str,
+        parent: Option<String>,
+        web: bool,
+        strict: bool,
+    ) -> anyhow::Result<()> {
+        if strict && web {
+            self.excluded.insert(id.to_owned());
+        }
+        if let Some(parent) = parent {
+            anyhow::ensure!(
+                !strict || self.parents.get(id).is_none_or(|prior| *prior == parent),
+                "会话 {id} 的父级记录冲突，已停止修复"
+            );
+            self.parents.insert(id.to_owned(), parent);
+        }
+        Ok(())
+    }
 }
 
 /// 统一识别会话根及其子代理后代。新版 catalog 是活跃根的唯一权威来源；旧库
@@ -109,17 +175,54 @@ pub fn session_scope(
     database_paths: &[PathBuf],
     rollout_paths: &[PathBuf],
 ) -> anyhow::Result<SessionScope> {
+    session_scope_with_policy(database_paths, rollout_paths, false)
+}
+
+fn session_scope_with_policy(
+    database_paths: &[PathBuf],
+    rollout_paths: &[PathBuf],
+    strict: bool,
+) -> anyhow::Result<SessionScope> {
     let mut facts = ScopeFacts::default();
     for path in database_paths {
-        collect_database_scope(path, &mut facts)?;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        collect_database_scope(&db, &mut facts, strict)?;
     }
+    complete_session_scope(facts, rollout_paths, strict)
+}
+
+fn complete_session_scope(
+    mut facts: ScopeFacts,
+    rollout_paths: &[PathBuf],
+    strict: bool,
+) -> anyhow::Result<SessionScope> {
     for path in rollout_paths {
-        collect_rollout_scope(path, &mut facts)?;
+        collect_rollout_scope(path, &mut facts, strict)
+            .with_context(|| format!("读取会话头失败：{}", path.display()))?;
+    }
+
+    if strict {
+        // Reconcile after all databases and files are known, independent of
+        // discovery order. An archived root is also positive local evidence.
+        for id in &facts.excluded {
+            anyhow::ensure!(
+                !facts.catalog_roots.contains(id) && facts.roots.get(id) != Some(&true),
+                "会话 {id} 的本地目录与排除标记冲突，已停止修复"
+            );
+        }
+        // A database without a catalog supplies its own legacy roots, just as
+        // in the preview. An unrelated catalog only excludes IDs it identifies.
+        facts
+            .roots
+            .retain(|id, _| !facts.excluded.contains(id) && !facts.parents.contains_key(id));
     }
 
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     for (child, parent) in &facts.parents {
-        if child != parent {
+        if child != parent && !facts.excluded.contains(child) {
             children
                 .entry(parent.clone())
                 .or_default()
@@ -136,6 +239,13 @@ pub fn session_scope(
             queue.extend(next.iter().cloned());
         }
     }
+    if strict {
+        // Children can also be listed locally. Only a broken parent chain
+        // would make an explicitly local entry unreachable from every root.
+        if let Some(id) = facts.catalog_roots.difference(&eligible).next() {
+            anyhow::bail!("本地目录会话 {id} 的父级链无法连接到有效会话，已停止修复");
+        }
+    }
     let eligible_rollouts = facts
         .rollout_ids
         .into_iter()
@@ -148,63 +258,118 @@ pub fn session_scope(
     })
 }
 
-fn collect_database_scope(path: &Path, facts: &mut ScopeFacts) -> anyhow::Result<()> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let catalog = table_columns(&db, "local_thread_catalog")?;
-    let hosts = table_columns(&db, "local_thread_catalog_hosts")?;
+fn collect_database_scope(
+    db: &Connection,
+    facts: &mut ScopeFacts,
+    strict: bool,
+) -> anyhow::Result<()> {
+    let columns = |table: &str| table_columns_with_policy(db, table, strict);
+    let catalog = columns("local_thread_catalog")?;
+    let hosts = columns("local_thread_catalog_hosts")?;
     let has_catalog = catalog.contains("thread_id");
     facts.has_catalog |= has_catalog;
-    if has_catalog
+    let readable = has_catalog
         && catalog.contains("source_kind")
         && catalog.contains("missing_candidate")
-        && hosts.contains("host_kind")
-    {
-        if let Some((catalog_key, host_key)) = catalog_host_join(&catalog, &hosts) {
-            let source_kind = "source_kind";
-            let missing = "missing_candidate";
-            let host_kind = "host_kind";
-            let sql = format!(
-                "SELECT c.thread_id FROM local_thread_catalog c JOIN local_thread_catalog_hosts h ON c.{catalog_key}=h.{host_key} WHERE h.{host_kind}='local' AND COALESCE(c.{source_kind},'')<>'chatgpt' AND COALESCE(c.{missing},0)=0"
+        && hosts.contains("host_kind");
+    let join = catalog_host_join(&catalog, &hosts);
+    anyhow::ensure!(
+        !strict || catalog.is_empty() || (readable && join.is_some()),
+        "local_thread_catalog 结构不完整，无法确认本地会话范围"
+    );
+    if let (true, Some((catalog_key, host_key))) = (strict && readable, join) {
+        // The browsing query filters missing hosts and broken flags before
+        // rusqlite can report them. Validate every row on the write path.
+        let sql = format!(
+            "SELECT c.thread_id, c.source_kind, c.missing_candidate, h.host_kind
+             FROM local_thread_catalog c LEFT JOIN local_thread_catalog_hosts h
+             ON c.{catalog_key}=h.{host_key}"
+        );
+        let mut statement = db.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let source: Option<String> = row.get(1)?;
+            let missing: i64 = row.get(2).context("无法读取目录 missing_candidate 标记")?;
+            let host: String = row.get(3).context("无法确认会话目录的主机归属")?;
+            anyhow::ensure!(
+                !id.trim().is_empty() && !host.trim().is_empty() && matches!(missing, 0 | 1),
+                "会话目录的 ID、主机或缺失标记无效"
             );
-            let mut statement = db.prepare(&sql)?;
-            let ids = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .flatten();
-            for id in ids {
+            if host == "local"
+                && missing == 0
+                && !source.is_some_and(|value| value.eq_ignore_ascii_case("chatgpt"))
+            {
+                facts.catalog_roots.insert(id.clone());
                 facts.roots.entry(id).or_insert(false);
+            } else {
+                facts.excluded.insert(id);
             }
+        }
+    } else if let (true, Some((catalog_key, host_key))) = (readable, join) {
+        let source_kind = "source_kind";
+        let missing = "missing_candidate";
+        let host_kind = "host_kind";
+        let sql = format!(
+            "SELECT c.thread_id FROM local_thread_catalog c JOIN local_thread_catalog_hosts h ON c.{catalog_key}=h.{host_key} WHERE h.{host_kind}='local' AND COALESCE(c.{source_kind},'')<>'chatgpt' AND COALESCE(c.{missing},0)=0"
+        );
+        let mut statement = db.prepare(&sql)?;
+        let ids = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for id in ids.flatten() {
+            facts.roots.entry(id).or_insert(false);
         }
     }
 
-    let thread_columns = table_columns(&db, "threads")?;
+    let thread_columns = columns("threads")?;
     if !thread_columns.contains("id") {
+        anyhow::ensure!(
+            !strict || thread_columns.is_empty(),
+            "threads 缺失 id，无法确认会话范围"
+        );
         return Ok(());
     }
     let archived = choose(&thread_columns, &["archived"], "0");
     let source = choose(&thread_columns, &["source"], "NULL");
-    let sql = format!("SELECT id, COALESCE({archived},0), {source} FROM threads");
+    let sql = format!("SELECT id, {archived}, {source} FROM threads");
     let mut statement = db.prepare(&sql)?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, i64>(1).unwrap_or_default() != 0,
-            row.get::<_, Option<String>>(2).unwrap_or_default(),
+            if strict {
+                row.get::<_, i64>(1)?
+            } else {
+                row.get::<_, i64>(1).unwrap_or_default()
+            },
+            if strict {
+                row.get::<_, Option<String>>(2)?
+            } else {
+                row.get::<_, Option<String>>(2).unwrap_or_default()
+            },
         ))
     })?;
-    for row in rows.flatten() {
-        let (id, archived, source) = row;
-        let (parent, chatgpt) = source.as_deref().map(scope_source).unwrap_or((None, false));
-        if let Some(parent) = parent {
-            facts.parents.insert(id.clone(), parent);
-        }
+    for row in rows {
+        let (id, archived, source) = match row {
+            Ok(row) => row,
+            Err(error) if strict => return Err(error.into()),
+            Err(_) => continue,
+        };
+        anyhow::ensure!(
+            !strict || (!id.trim().is_empty() && matches!(archived, 0 | 1)),
+            "threads 的会话标识或归档状态异常，无法确认会话范围"
+        );
+        let archived = archived != 0;
+        let (parent, chatgpt) = match source.as_deref() {
+            Some(source) => scope_source(source, strict)?,
+            None => (None, false),
+        };
+        facts.record_source(&id, parent, chatgpt, strict)?;
         if chatgpt {
-            facts.roots.remove(&id);
+            if !strict {
+                facts.roots.remove(&id);
+            }
             continue;
         }
-        if archived && !facts.parents.contains_key(&id) {
+        if archived && (strict || !facts.parents.contains_key(&id)) {
             facts.roots.insert(id.clone(), true);
         } else if !has_catalog && !facts.parents.contains_key(&id) {
             facts.roots.entry(id).or_insert(false);
@@ -226,71 +391,128 @@ fn catalog_host_join(
     .find(|(left, right)| catalog.contains(*left) && hosts.contains(*right))
 }
 
-fn collect_rollout_scope(path: &Path, facts: &mut ScopeFacts) -> anyhow::Result<()> {
-    let file = fs::File::open(path)?;
-    for line in std::io::BufReader::new(file)
-        .take(MAX_ROLLOUT_SCAN_BYTES)
-        .lines()
-    {
-        let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
-            continue;
+fn collect_rollout_scope(path: &Path, facts: &mut ScopeFacts, strict: bool) -> anyhow::Result<()> {
+    // Read-only browsing keeps its small budget. Repair must finish the current
+    // record before deciding whether it contains the session identity.
+    let limit = if strict {
+        u64::MAX
+    } else {
+        MAX_ROLLOUT_SCAN_BYTES
+    };
+    // Header discovery usually needs only one short record. Reserve the
+    // larger streaming buffer for full-file analysis and rewriting.
+    let mut lines = RolloutLines::new(BufReader::new(fs::File::open(path)?).take(limit));
+    let mut scanned = 0;
+    while scanned < MAX_ROLLOUT_SCAN_BYTES {
+        let Some(line) = lines.next()? else { break };
+        scanned += line.len() as u64;
+        let record = if strict {
+            let Some(record) = routing_record(line)? else {
+                continue;
+            };
+            record
+        } else {
+            // Preserve BufRead::lines semantics for existing read-only callers:
+            // invalid UTF-8 is an I/O error, but a malformed JSON line is skipped.
+            let text = std::str::from_utf8(line)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let Ok(record) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            record
         };
         if record.get("type").and_then(Value::as_str) != Some("session_meta") {
             continue;
         }
         let payload = record.get("payload").unwrap_or(&Value::Null);
-        let Some(id) = payload.get("id").and_then(Value::as_str) else {
+        let Some(id) = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !strict || !id.trim().is_empty())
+        else {
+            anyhow::ensure!(!strict, "session_meta.id 缺失或无效");
             break;
         };
-        let (parent, chatgpt) = payload
-            .get("source")
-            .map(scope_source_value)
-            .unwrap_or((None, false));
-        if let Some(parent) = parent {
-            facts.parents.insert(id.to_owned(), parent);
-        }
+        let source = &payload["source"];
+        let parent = if strict {
+            checked_parent(session_meta_parents(&record))?
+        } else {
+            // Keep the existing source-only interpretation for browsing.
+            source_parents(source)
+                .next()
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let chatgpt = source_is_web(source);
+        facts.record_source(id, parent, chatgpt, strict)?;
+        let archived = path
+            .components()
+            .any(|part| part.as_os_str() == "archived_sessions");
         if !chatgpt
-            && !facts.parents.contains_key(id)
-            && (path
-                .components()
-                .any(|part| part.as_os_str() == "archived_sessions")
-                || !facts.has_catalog)
+            && (strict || !facts.parents.contains_key(id))
+            && (archived || !facts.has_catalog)
         {
-            facts.roots.insert(
-                id.to_owned(),
-                path.components()
-                    .any(|part| part.as_os_str() == "archived_sessions"),
-            );
+            if strict && !archived {
+                facts.roots.entry(id.to_owned()).or_insert(false);
+            } else {
+                facts.roots.insert(id.to_owned(), archived);
+            }
         }
         facts.rollout_ids.push((path.to_path_buf(), id.to_owned()));
-        break;
+        return Ok(());
     }
+    anyhow::ensure!(!strict, "未能在会话头中确认 session_meta.id，已停止写入");
     Ok(())
 }
 
-fn scope_source(source: &str) -> (Option<String>, bool) {
-    serde_json::from_str::<Value>(source)
-        .ok()
-        .map(|value| scope_source_value(&value))
-        .unwrap_or((None, source.eq_ignore_ascii_case("chatgpt")))
+fn source_parents(source: &Value) -> impl Iterator<Item = &Value> {
+    let subagent = &source["subagent"];
+    [
+        subagent["thread_spawn"].get("parent_thread_id"),
+        subagent.get("parent_thread_id"),
+        source.get("parent_thread_id"),
+    ]
+    .into_iter()
+    .flatten()
 }
 
-fn scope_source_value(value: &Value) -> (Option<String>, bool) {
-    let parent = value
-        .pointer("/subagent/thread_spawn/parent_thread_id")
-        .or_else(|| value.pointer("/subagent/parent_thread_id"))
-        .or_else(|| value.get("parent_thread_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let chatgpt = value == "chatgpt"
+fn checked_parent<'a>(fields: impl Iterator<Item = &'a Value>) -> anyhow::Result<Option<String>> {
+    let mut parent = None;
+    for field in fields.filter(|value| !value.is_null()) {
+        let id = field
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .context("会话父级标识无效，已停止修复")?;
+        anyhow::ensure!(
+            parent.is_none_or(|prior| prior == id),
+            "会话父级记录冲突，已停止修复"
+        );
+        parent = Some(id);
+    }
+    Ok(parent.map(str::to_owned))
+}
+
+fn scope_source(source: &str, strict: bool) -> anyhow::Result<(Option<String>, bool)> {
+    let Ok(value) = serde_json::from_str::<Value>(source) else {
+        return Ok((None, source.eq_ignore_ascii_case("chatgpt")));
+    };
+    let mut parents = source_parents(&value);
+    let parent = if strict {
+        checked_parent(parents)?
+    } else {
+        parents.next().and_then(Value::as_str).map(str::to_owned)
+    };
+    Ok((parent, source_is_web(&value)))
+}
+
+fn source_is_web(value: &Value) -> bool {
+    value == "chatgpt"
         || value
             .get("source_kind")
             .or_else(|| value.get("kind"))
             .or_else(|| value.get("type"))
             .and_then(Value::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case("chatgpt"));
-    (parent, chatgpt)
+            .is_some_and(|value| value.eq_ignore_ascii_case("chatgpt"))
 }
 
 pub fn scan(codex_home: &Path) -> RepairScan {
@@ -563,6 +785,7 @@ pub(crate) fn repair_after_connection_switch_with_commit(
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RepairTestStage {
     AfterBackup(PathBuf),
+    BeforeBackupManifest(PathBuf),
     AfterRolloutWrite(PathBuf),
     BeforeDatabaseCommit(PathBuf),
     AfterHistoryModeCommitted,
@@ -619,12 +842,10 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
     #[cfg(target_os = "macos")]
     crate::storage::recover_interrupted_writes(codex_home, || Ok(may_write()?))?;
     let manifest = load_manifest(manifest_path);
-    let all_rollouts = rollout_files(codex_home);
-    let all_databases = database_paths(codex_home);
-    let databases = repair_database_paths(codex_home, &all_databases)
-        .map_err(|error| AppError::Internal(format!("会话数据库：{error}")))?;
-    let scope = session_scope(&all_databases, &all_rollouts)
-        .map_err(|error| AppError::Internal(format!("无法确定本地会话范围：{error}")))?;
+    let all_rollouts = rollout_candidates(codex_home, true)?;
+    let all_databases = database_candidates(codex_home, true)?;
+    let (scope, mut databases) = repair_scope(codex_home, &all_databases, &all_rollouts)
+        .map_err(|error| AppError::Internal(format!("无法确定本地会话范围：{error:#}")))?;
     let rollouts = all_rollouts
         .into_iter()
         .filter(|path| scope.rollout_is_eligible(path))
@@ -728,8 +949,8 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
     }
 
     let mut database_plans: Vec<(PathBuf, usize, String)> = Vec::new();
-    for path in &databases {
-        match preflight_database(path, target_provider, &scope) {
+    for (path, database) in &databases {
+        match preflight_database(&database.connection, target_provider, &scope) {
             Ok(rows) if rows > 0 => database_plans.push((path.clone(), rows, file_sha256(path)?)),
             Ok(_) => {}
             Err(error) => {
@@ -758,6 +979,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
         &scope,
         &rollouts,
         &length_changing_rollouts,
+        &mut databases,
     )
     .map_err(|error| AppError::Internal(format!("会话历史恢复：{error}")))?;
     if !recovery_plans.is_empty() {
@@ -765,8 +987,10 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
             .map_err(|error| AppError::Internal(format!("会话历史恢复：{error}")))?;
     }
     let history_database = codex_home.join(THREAD_HISTORY_FILE);
-    let history_database_hash = history_database
-        .is_file()
+    let history_exists = databases.contains_key(&history_database);
+    let mut expected_history = (!length_changing_rollouts.is_empty())
+        .then_some((history_database.as_path(), history_exists));
+    let history_database_hash = (history_exists && !recovery_plans.is_empty())
         .then(|| file_sha256(&history_database))
         .transpose()?;
     // ---- 执行阶段：备份 + 写入，任一步失败整体回滚 ----
@@ -778,22 +1002,25 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
         }
         let mut backup = RepairBackup::create()
             .map_err(|error| AppError::Internal(format!("无法创建回滚备份：{error}")))?;
+        backup.databases = databases;
         let mut backed_paths = HashSet::new();
         let mut written_paths = HashMap::new();
         let mut retained_rollouts = Vec::new();
         let commit = (|| -> anyhow::Result<()> {
+            // Resolve the bundled CLI and check the complete argument list before
+            // touching live files. Staging changes only paths, never logical IDs.
+            let stage = backup.dir.join("migration");
+            let needs_cli = !recovery_plans.is_empty();
+            #[cfg(test)]
+            let needs_cli = needs_cli && migration_runner.is_none();
+            let migration_command = needs_cli
+                .then(|| codex_history_migration_command(&stage, configured_app, &recovery_plans))
+                .transpose()?;
             // 所有目标在首次写入前完成哈希守卫和备份；后续阶段不得再把“刚写过的
             // 文件”当作备份源。
-            for plan in &repair_plans {
-                let RolloutPlan::Repair {
-                    path,
-                    original_sha256,
-                    ..
-                } = plan
-                else {
-                    continue;
-                };
-                backup.add_rollout(path, original_sha256)?;
+            backup.snapshot_rollouts(&repair_plans, worker_count)?;
+            for entry in &backup.entries {
+                let path = &entry.original;
                 backed_paths.insert(path.clone());
                 #[cfg(test)]
                 run_repair_test_hook(&mut test_hook, RepairTestStage::AfterBackup(path.clone()))?;
@@ -826,15 +1053,6 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                         RepairTestStage::AfterBackup(history_database.clone()),
                     )?;
                 }
-                let state_database = codex_home.join("state_5.sqlite");
-                if backed_paths.insert(state_database.clone()) {
-                    backup.add_sqlite_database(&state_database)?;
-                    #[cfg(test)]
-                    run_repair_test_hook(
-                        &mut test_hook,
-                        RepairTestStage::AfterBackup(state_database.clone()),
-                    )?;
-                }
                 for logical_plan in &recovery_plans {
                     for plan in &logical_plan.rollouts {
                         if backed_paths.insert(plan.path.clone()) {
@@ -848,6 +1066,20 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     }
                 }
             }
+            // No live path has changed yet. Publish the entire rollback inventory
+            // atomically once, after every snapshot and before the first write.
+            #[cfg(test)]
+            run_repair_test_hook(
+                &mut test_hook,
+                RepairTestStage::BeforeBackupManifest(backup.dir.clone()),
+            )?;
+            backup.write_manifest().context("写入会话回滚清单失败")?;
+            check_database_versions(
+                codex_home,
+                &all_databases,
+                &backup.databases,
+                expected_history,
+            )?;
             for plan in repair_plans.drain(..) {
                 let RolloutPlan::Repair {
                     path,
@@ -869,6 +1101,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     &repaired_sha256,
                     &mut written_paths,
                     &mut retained_rollouts,
+                    &mut backup.stages,
                     |output| {
                         let analysis = analyze_rollout_metadata_in_place(
                             &path,
@@ -936,7 +1169,6 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
             }
             if !recovery_plans.is_empty() {
                 let state_database = codex_home.join("state_5.sqlite");
-                let stage = backup.dir.join("migration");
                 fs::create_dir(&stage)?;
                 let staged_state = stage.join("state_5.sqlite");
                 let staged_history = stage.join(THREAD_HISTORY_FILE);
@@ -974,20 +1206,21 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                         plan.path = staged;
                     }
                 }
-                let original_paths =
-                    relocate_thread_paths(&staged_state, &recovery_plans, &staged_plans)?;
+                relocate_thread_paths(&staged_state, &recovery_plans, &staged_plans)?;
                 mark_database_history_legacy(&staged_state, &staged_plans, &mut may_write)?;
                 #[cfg(test)]
                 run_repair_test_hook(&mut test_hook, RepairTestStage::AfterHistoryModeCommitted)?;
-                #[cfg(test)]
-                let migration_report = if let Some(runner) = migration_runner {
-                    runner(&stage, configured_app, &staged_plans)?
-                } else {
-                    run_codex_history_migration(&stage, configured_app, &staged_plans)?
+                let migration_report = match migration_command {
+                    Some(command) => run_codex_history_migration(&stage, command, &staged_plans)?,
+                    #[cfg(test)]
+                    None => migration_runner.expect("test migration runner")(
+                        &stage,
+                        configured_app,
+                        &staged_plans,
+                    )?,
+                    #[cfg(not(test))]
+                    None => anyhow::bail!("历史迁移命令未完成预检"),
                 };
-                #[cfg(not(test))]
-                let migration_report =
-                    run_codex_history_migration(&stage, configured_app, &staged_plans)?;
                 #[cfg(test)]
                 run_repair_test_hook(
                     &mut test_hook,
@@ -999,18 +1232,8 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     &staged_plans,
                     &migration_report,
                     target_provider,
+                    &scope,
                 )?;
-                if !original_paths.is_empty() {
-                    let mut db = Connection::open(&staged_state)?;
-                    let tx = db.transaction()?;
-                    for (id, path) in original_paths {
-                        tx.execute(
-                            "UPDATE threads SET rollout_path=?2 WHERE id=?1",
-                            (&id, &path),
-                        )?;
-                    }
-                    tx.commit()?;
-                }
                 for (live, staged) in recovery_plans
                     .iter()
                     .flat_map(|p| &p.rollouts)
@@ -1027,26 +1250,25 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                         &replacement,
                         &mut written_paths,
                         &mut retained_rollouts,
+                        &mut backup.stages,
                         |output| copy_rollout(&staged.path, output, &replacement),
                     )? {
                         anyhow::bail!("会话 {} 在迁移期间发生变化。", live.path.display());
                     }
                     affected_paths.push(live.path.clone());
                 }
-                for (live, staged) in [
-                    (&state_database, &staged_state),
-                    (&history_database, &staged_history),
-                ] {
+                // Only the projection must be published. The live state already
+                // has paginated history, original paths and the committed route.
+                // Never import unrelated CLI changes from the staging database.
+                if history_database_hash.is_some() {
                     if !may_write()? {
                         anyhow::bail!("修复目标已变化，历史恢复已终止。");
                     }
-                    if live == &history_database && history_database_hash.is_none() {
-                        continue;
-                    }
-                    backup.database_mut(live)?.replace_from(staged)?;
-                    written_paths.insert(live.clone(), RepairWrite::Database);
+                    backup
+                        .database_mut(&history_database)?
+                        .replace_from(&staged_history)?;
+                    written_paths.insert(history_database.clone(), RepairWrite::Database);
                 }
-                affected_paths.push(state_database);
                 affected_paths.push(history_database.clone());
             }
             verify_repair_commit(
@@ -1055,6 +1277,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 target_provider,
                 &scope,
                 &backup,
+                worker_count,
             )?;
             // An independently created history database wins. When we publish it,
             // record that write before any fallible activation work.
@@ -1068,13 +1291,18 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 snapshot_sqlite_to(&source, &standalone)?;
                 let published_hash = file_sha256(&standalone)?;
                 ensure_history_has_no_sidecars(&history_database)?;
+                let created = |path: &Path| backup.stages.record(path);
                 #[cfg(not(test))]
-                let publication =
-                    crate::storage::atomic_create_if_absent(&history_database, &standalone)?;
+                let publication = crate::storage::atomic_create_if_absent(
+                    &history_database,
+                    &standalone,
+                    created,
+                )?;
                 #[cfg(test)]
                 let publication = crate::storage::atomic_create_if_absent_with_sync(
                     &history_database,
                     &standalone,
+                    created,
                     |path| {
                         run_repair_test_hook(
                             &mut test_hook,
@@ -1088,6 +1316,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     history_database.clone(),
                     RepairWrite::CreatedSqlite(published_hash.clone()),
                 );
+                expected_history = Some((history_database.as_path(), true));
                 ensure_history_has_no_sidecars(&history_database)?;
                 anyhow::ensure!(
                     file_sha256(&history_database)? == published_hash,
@@ -1110,23 +1339,42 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 );
             }
             anyhow::ensure!(may_write()?, "修复目标已变化，连接未切换。");
+            check_database_versions(
+                codex_home,
+                &all_databases,
+                &backup.databases,
+                expected_history,
+            )?;
             finish()?;
             Ok(())
         })();
         if let Err(error) = commit {
             let incomplete_publication = error.is::<UnfinishedFilePublication>();
             if written_paths.is_empty() && !incomplete_publication {
-                let _ = backup.cleanup();
+                // A failed first replacement can already have moved the original
+                // out and back. Its delayed directory entries need the same check.
+                #[cfg(windows)]
+                let error = format!("{error}{}", backup.close_windows_writes());
+                if let Err(cleanup) = backup.cleanup() {
+                    return Err(AppError::Internal(format!(
+                        "会话归属修复未完成，写入前预检或备份失败：{error}；无法清理备份 {}：{cleanup}",
+                        backup.dir.display()
+                    )));
+                }
                 return Err(AppError::Internal(format!(
                     "会话归属修复未完成，写入前预检或备份失败：{error}"
                 )));
             }
-            let restore_error = backup.restore_selected(&written_paths);
+            let restore_error = backup.restore_selected(&written_paths, &mut retained_rollouts);
+            let retained = retained_rollout_notice(&retained_rollouts);
+            #[cfg(windows)]
+            let retained = retained + &backup.close_windows_writes();
+            let error = format!("{error}{retained}");
             return match (restore_error, incomplete_publication) {
                 (Ok(()), false) => {
                     backup.cleanup().map_err(|cleanup| {
                         AppError::Internal(format!(
-                            "会话归属修复未完成，已回滚全部修改，但无法清理备份 {}：{cleanup}",
+                            "会话归属修复未完成，已回滚全部修改，但无法清理备份 {}：{cleanup}{retained}",
                             backup.dir.display()
                         ))
                     })?;
@@ -1144,20 +1392,30 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 ))),
             };
         }
+        #[cfg(windows)]
+        let pending = backup.close_windows_writes();
         if result.warnings.is_empty() {
-            let _ = backup.cleanup();
+            if let Err(error) = backup.cleanup() {
+                result.warnings.push(format!(
+                    "会话已修复，但无法清理临时备份 {}：{error}",
+                    backup.dir.display()
+                ));
+            }
         }
-        if let Some((example, _)) = retained_rollouts.first() {
-            result.warnings.push(format!(
-                "文件系统无法核实旧文件已关闭，已在会话所在目录保留 {} 份原文件。例如 {}。",
-                retained_rollouts.len(),
-                example.display()
-            ));
+        #[cfg(windows)]
+        if !pending.is_empty() {
+            result.warnings.push(pending);
+        }
+        if !retained_rollouts.is_empty() {
+            result
+                .warnings
+                .push(retained_rollout_notice(&retained_rollouts));
         }
     } else {
         if !may_write()? {
             return Err(AppError::StaleOperation);
         }
+        check_database_versions(codex_home, &all_databases, &databases, expected_history)?;
         finish()?;
     }
 
@@ -1167,11 +1425,18 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
         ..SessionRepairManifest::default()
     };
     next_manifest.entries.extend(cached_entries);
-    next_manifest.entries.extend(
+    // Activation is already committed. A worker startup failure must not
+    // turn a successful repair into an error or publish a partial cache.
+    let entries = map_repair_files(&recorded, worker_count, |_, record| {
+        Ok(record.to_entry(target_provider))
+    })
+    .unwrap_or_else(|_| {
         recorded
             .iter()
-            .map(|record| record.to_entry(target_provider)),
-    );
+            .map(|r| r.to_entry(target_provider))
+            .collect()
+    });
+    next_manifest.entries.extend(entries);
     save_manifest(manifest_path, &next_manifest);
 
     // Publication can carry a durability warning after its name is live.
@@ -1227,27 +1492,64 @@ fn atomic_write_if_unchanged_and_track(
     replacement: &str,
     written_paths: &mut HashMap<PathBuf, RepairWrite>,
     retained_rollouts: &mut Vec<(PathBuf, String)>,
+    stages: &mut RepairStages,
     write: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     // A failed transform has not touched the live file. In particular, an
     // external edit detected here must never be counted as our own write.
-    let staged = write_temporary_with(path, write)?;
+    let staged = write_temporary_with(path, |p| stages.record(p), write)?;
     let written = track_atomic_write_result(path, expected, replacement, written_paths, || {
         conditional_publish(
             path,
             staged,
             FileCheck::Sha256(expected),
             FileCheck::Sha256(replacement),
+            |p| stages.record(p),
         )
     })?;
+    Ok(confirm_rollout_publication(
+        &written,
+        path,
+        expected,
+        retained_rollouts,
+    ))
+}
+
+fn retained_rollout_notice(retained: &[(PathBuf, String)]) -> String {
+    if retained.is_empty() {
+        return String::new();
+    }
+    let paths = retained
+        .iter()
+        .take(3)
+        .map(|(path, _)| path.display().to_string())
+        .collect::<Vec<_>>();
+    format!(
+        " 已保留 {} 份未能安全清理的会话文件{}：{}。",
+        retained.len(),
+        if retained.len() > paths.len() {
+            "，仅列出前 3 份"
+        } else {
+            ""
+        },
+        paths.join("、")
+    )
+}
+
+fn confirm_rollout_publication(
+    written: &ConditionalWrite,
+    path: &Path,
+    expected: &str,
+    retained_rollouts: &mut Vec<(PathBuf, String)>,
+) -> bool {
     if let ConditionalWrite::Written {
         retained: Some(retained),
         ..
-    } = &written
+    } = written
     {
         retained_rollouts.push((retained.clone(), expected.to_owned()));
     }
-    Ok(written.confirm_publication(path))
+    written.confirm_publication(path)
 }
 
 fn track_atomic_write_result(
@@ -1442,6 +1744,7 @@ fn preflight_paginated_history_recovery(
     scope: &SessionScope,
     rollouts: &[PathBuf],
     force_recovery_rollouts: &HashSet<PathBuf>,
+    databases: &mut BTreeMap<PathBuf, RepairDatabase>,
 ) -> anyhow::Result<Vec<LogicalThreadHistoryRecoveryPlan>> {
     // 等长 provider 原位替换不会移动任何 rollout 字节或 ordinal，也不需要
     // 修复既有 projection。分页恢复仅服务于确实改变记录宽度的 rollout；
@@ -1459,29 +1762,24 @@ fn preflight_paginated_history_recovery(
             forced_pagination_evidence(rollout_reader(path)?)?,
         );
     }
-    if !force_recovery_rollouts.is_empty() {
-        ensure_migration_uses_backed_up_databases(codex_home)?;
-    }
+    ensure_migration_uses_backed_up_databases(codex_home)?;
     let history_path = codex_home.join(THREAD_HISTORY_FILE);
-    let mut history = if !force_recovery_rollouts.is_empty() && history_path.is_file() {
-        Some(Connection::open_with_flags(
-            &history_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?)
-    } else {
-        None
-    };
+    // An empty projection is evidence too. Keep its first connection even
+    // when preflight decides a legacy rollout needs no migration or backup.
+    if history_path.try_exists()? {
+        let database = RepairDatabase::watch_read_only(&history_path)?;
+        databases.insert(history_path.clone(), database);
+    }
+    let history = databases.get(&history_path).map(|db| &db.connection);
     let history_has_projection_evidence = history
-        .as_ref()
         .map(history_connection_has_projection_evidence)
         .transpose()?
         .unwrap_or(false);
-    let forced_has_pagination_evidence = !force_recovery_rollouts.is_empty()
-        && (history_has_projection_evidence
-            || forced_evidence.values().any(|evidence| {
-                evidence.history_mode.as_deref() == Some("paginated")
-                    || evidence.has_non_null_history_base
-            }));
+    let forced_has_pagination_evidence = history_has_projection_evidence
+        || forced_evidence.values().any(|evidence| {
+            evidence.history_mode.as_deref() == Some("paginated")
+                || evidence.has_non_null_history_base
+        });
     let state_path = codex_home.join("state_5.sqlite");
     if !state_path.is_file() {
         if forced_has_pagination_evidence {
@@ -1516,13 +1814,7 @@ fn preflight_paginated_history_recovery(
         })
         .collect::<anyhow::Result<HashSet<_>>>()?;
 
-    if history.is_none() && history_path.is_file() {
-        history = Some(Connection::open_with_flags(
-            &history_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?);
-    }
-    if let Some(history) = history.as_ref() {
+    if let Some(history) = history {
         for (table, required) in [
             (
                 "thread_history_projection_state",
@@ -1626,7 +1918,7 @@ fn preflight_paginated_history_recovery(
         {
             anyhow::bail!("rollout 元数据预检前后不一致，拒绝恢复");
         }
-        let projection_was_healthy = paginated_projection_is_valid(history.as_ref(), &info)?;
+        let projection_was_healthy = paginated_projection_is_valid(history, &info)?;
         // 旧版跳号历史只能沿用已验证的投影。当前官方迁移器不能保证重放缺号
         // 记录时保持原边界；变长改写和损坏投影都必须在任何写入前拒绝。
         if let Some((previous, ordinal, offset)) = info
@@ -2065,17 +2357,21 @@ fn resolve_complete_paginated_lineage(
 
 /// 只识别 Codex 已知的子代理父线程字段。未知形态一律按根会话校验，避免把
 /// 根会话误放宽为只需要 projection state。
-fn session_meta_parent_thread_id(record: &Value) -> Option<&str> {
+fn session_meta_parents(record: &Value) -> impl Iterator<Item = &Value> {
+    let payload = &record["payload"];
     [
-        "/payload/parent_thread_id",
-        "/parent_thread_id",
-        "/payload/source/subagent/thread_spawn/parent_thread_id",
-        "/payload/source/subagent/parent_thread_id",
-        "/payload/source/parent_thread_id",
+        payload.get("parent_thread_id"),
+        record.get("parent_thread_id"),
     ]
     .into_iter()
-    .find_map(|path| record.pointer(path).and_then(Value::as_str))
-    .filter(|parent| !parent.trim().is_empty())
+    .flatten()
+    .chain(source_parents(&payload["source"]))
+}
+
+fn session_meta_parent_thread_id(record: &Value) -> Option<&str> {
+    session_meta_parents(record)
+        .find_map(Value::as_str)
+        .filter(|parent| !parent.trim().is_empty())
 }
 
 fn paginated_projection_is_valid(
@@ -2331,13 +2627,11 @@ struct MigrationOutcome {
 
 fn run_codex_history_migration(
     codex_home: &Path,
-    configured_app: Option<&str>,
+    command: std::process::Command,
     plans: &[LogicalThreadHistoryRecoveryPlan],
 ) -> anyhow::Result<MigrationReport> {
     ensure_migration_uses_backed_up_databases(codex_home)?;
-    let output = codex_history_migration_command(codex_home, configured_app, plans)?
-        .output()
-        .map_err(|error| anyhow::anyhow!("无法启动 Codex 历史迁移器：{error}"))?;
+    let output = migration_output(command, Duration::from_secs(15 * 60), 16 * 1024 * 1024)?;
     if !output.status.success() {
         anyhow::bail!(
             "Codex 历史迁移器失败：{}",
@@ -2348,6 +2642,208 @@ fn run_codex_history_migration(
         .map_err(|error| anyhow::anyhow!("无法解析 Codex 历史迁移结果：{error}"))?;
     validate_migration_report(plans, &report)?;
     Ok(report)
+}
+
+// Cooperate with cancellation even if a writer continuously feeds stderr
+// or the reader was not yet scheduled when the deadline elapsed.
+struct MigrationPipe {
+    inner: Box<dyn Read + Send>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Read for MigrationPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let result = self.inner.read(buffer);
+        // read_to_end and copy retry Interrupted, rechecking stop before
+        // the next blocking read. A quiet CLI has not reached EOF.
+        #[cfg(unix)]
+        if matches!(&result, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+        {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        result
+    }
+}
+
+// A descendant can hold a writer without producing any bytes. Anonymous Unix
+// sockets let the reader wake up to check cancellation even in that case.
+#[cfg(unix)]
+fn migration_socket() -> std::io::Result<(std::os::unix::net::UnixStream, std::process::Stdio)> {
+    let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_millis(200)))?;
+    Ok((reader, std::os::fd::OwnedFd::from(writer).into()))
+}
+
+// Drain both pipes concurrently. Only the JSON report must be complete. Keep
+// a bounded diagnostic prefix even if the CLI writes extensive progress logs.
+fn migration_output(
+    mut command: std::process::Command,
+    timeout: Duration,
+    report_limit: u64,
+) -> anyhow::Result<std::process::Output> {
+    use std::process::{Output, Stdio};
+
+    #[cfg(unix)]
+    let ((stdout, out_writer), (stderr, err_writer)) = (migration_socket()?, migration_socket()?);
+    #[cfg(not(unix))]
+    let (out_writer, err_writer) = (Stdio::piped(), Stdio::piped());
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(out_writer)
+        .stderr(err_writer)
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("无法启动 Codex 历史迁移器：{error}"))?;
+    drop(command); // Close the parent's copies of the socket writers.
+    let deadline = Instant::now() + timeout;
+    let mut readers = Vec::with_capacity(2);
+    #[cfg(windows)]
+    let mut handles = Vec::with_capacity(2);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = (|| -> anyhow::Result<Output> {
+        let (send, receive) = std::sync::mpsc::channel();
+        #[cfg(not(unix))]
+        let (stdout, stderr) = (
+            child.stdout.take().context("无法读取迁移结果")?,
+            child.stderr.take().context("无法读取迁移诊断")?,
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle;
+            handles.push(stdout.as_handle().try_clone_to_owned()?);
+            handles.push(stderr.as_handle().try_clone_to_owned()?);
+        }
+        let stdout: Box<dyn Read + Send> = Box::new(stdout);
+        let stderr: Box<dyn Read + Send> = Box::new(stderr);
+        for (diagnostic, inner) in [(false, stdout), (true, stderr)] {
+            let mut pipe = MigrationPipe {
+                inner,
+                stop: stop.clone(),
+            };
+            let send = send.clone();
+            readers.push(std::thread::Builder::new().spawn(move || {
+                let mut bytes = Vec::new();
+                let limit = if diagnostic {
+                    16 * 1024
+                } else {
+                    report_limit + 1
+                };
+                let read = pipe
+                    .by_ref()
+                    .take(limit)
+                    .read_to_end(&mut bytes)
+                    .and_then(|_| {
+                        if diagnostic {
+                            std::io::copy(&mut pipe, &mut std::io::sink())?;
+                        }
+                        Ok(bytes)
+                    });
+                let _ = send.send((diagnostic, read));
+            })?);
+        }
+        drop(send);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut pipe_deadline = deadline;
+        for _ in 0..2 {
+            let (diagnostic, read) = loop {
+                use std::sync::mpsc::RecvTimeoutError;
+                let remaining = pipe_deadline.saturating_duration_since(Instant::now());
+                match receive.recv_timeout(remaining.min(Duration::from_secs(1))) {
+                    Ok(message) => break message,
+                    Err(RecvTimeoutError::Disconnected) => anyhow::bail!("迁移结果读取中断"),
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now = Instant::now();
+                        anyhow::ensure!(now < deadline, "Codex 历史迁移器超时");
+                        anyhow::ensure!(
+                            now < pipe_deadline,
+                            "迁移器退出后输出管道仍被占用，无法确认迁移结果"
+                        );
+                        // A descendant may inherit either writer. Allow buffered
+                        // output to drain, without waiting the full migration timeout.
+                        if pipe_deadline == deadline && child.try_wait()?.is_some() {
+                            pipe_deadline = deadline.min(now + Duration::from_secs(2));
+                        }
+                    }
+                }
+            };
+            if diagnostic {
+                stderr = read?;
+            } else {
+                stdout = read?;
+                anyhow::ensure!(
+                    stdout.len() as u64 <= report_limit,
+                    "Codex 历史迁移结果超过大小限制"
+                );
+            }
+        }
+        // A process can close both pipes and continue running.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(!remaining.is_zero(), "Codex 历史迁移器超时");
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    })();
+    if let Err(error) = &result {
+        stop.store(true, Ordering::Relaxed);
+        let kill = child.kill();
+        #[cfg(windows)]
+        cancel_migration_reads(&readers, &handles);
+        #[cfg(unix)]
+        for reader in readers {
+            let _ = reader.join();
+        }
+        if let Err(kill) = kill {
+            if child.try_wait()?.is_none() {
+                anyhow::bail!("{error}，无法终止 Codex 历史迁移器：{kill}");
+            }
+        }
+        child
+            .wait()
+            .with_context(|| format!("{error}，无法回收 Codex 历史迁移器"))?;
+    }
+    result
+}
+
+#[cfg(windows)]
+fn cancel_migration_reads(
+    readers: &[std::thread::JoinHandle<()>],
+    handles: &[std::os::windows::io::OwnedHandle],
+) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::IO::{CancelIoEx, CancelSynchronousIo},
+    };
+
+    // An inherited writer can outlive the CLI. Cancel only our dedicated
+    // readers. Cancellation is asynchronous and can race the next read.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while readers.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+        for (reader, pipe) in readers.iter().zip(handles) {
+            if !reader.is_finished() {
+                // SAFETY: both handles are owned for this call. Only this reader
+                // uses the pipe. ChildStdout/Stderr may use overlapped I/O.
+                unsafe {
+                    let _ = CancelIoEx(HANDLE(pipe.as_raw_handle()), None);
+                    let _ = CancelSynchronousIo(HANDLE(reader.as_raw_handle()));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if readers.iter().any(|thread| !thread.is_finished()) {
+        tracing::warn!("历史迁移输出读取线程未在取消期限内退出");
+    }
 }
 
 fn ensure_migration_uses_backed_up_databases(codex_home: &Path) -> anyhow::Result<()> {
@@ -2459,13 +2955,12 @@ fn relocate_thread_paths(
     state: &Path,
     live: &[LogicalThreadHistoryRecoveryPlan],
     staged: &[LogicalThreadHistoryRecoveryPlan],
-) -> anyhow::Result<Vec<(String, String)>> {
+) -> anyhow::Result<()> {
     let mut db = Connection::open(state)?;
     if !table_columns(&db, "threads")?.contains("rollout_path") {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let tx = db.transaction()?;
-    let mut originals = Vec::new();
     for (live, staged) in live.iter().zip(staged) {
         let id = &live.logical_thread_id;
         let saved: Option<String> = tx.query_row(
@@ -2484,11 +2979,10 @@ fn relocate_thread_paths(
                 "UPDATE threads SET rollout_path=?2 WHERE id=?1",
                 (id, destination.path.to_string_lossy().as_ref()),
             )?;
-            originals.push((id.clone(), saved));
         }
     }
     tx.commit()?;
-    Ok(originals)
+    Ok(())
 }
 
 fn codex_history_migration_command(
@@ -2506,10 +3000,16 @@ fn codex_history_migration_command(
         .arg("--json");
     let mut seen = BTreeSet::new();
     for plan in plans {
+        anyhow::ensure!(
+            !plan.logical_thread_id.contains('\0'),
+            "历史迁移线程 ID 含无效字符"
+        );
         if seen.insert(&plan.logical_thread_id) {
             command.arg("--thread").arg(&plan.logical_thread_id);
         }
     }
+    #[cfg(windows)]
+    check_migration_command_length(&command)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2519,12 +3019,34 @@ fn codex_history_migration_command(
     Ok(command)
 }
 
+#[cfg(windows)]
+fn check_migration_command_length(command: &std::process::Command) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    // CreateProcessW includes the quoted program name and the terminating
+    // NUL. IDs and flags normally need no quotes. Count a conservative upper
+    // bound for escaped backslashes and quotes in nonstandard IDs.
+    let mut units = command.get_program().encode_wide().count() + 3;
+    for arg in command.get_args() {
+        let arg = arg.to_str().context("无效的历史迁移参数")?;
+        units += 1 + arg.encode_utf16().count();
+        if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+            units += 2 + arg.matches(['\\', '"']).count();
+        }
+    }
+    anyhow::ensure!(
+        units <= 32_767,
+        "需要重建的分页历史过多，命令行超出 Windows 长度限制，已在写入前停止迁移"
+    );
+    Ok(())
+}
+
 fn verify_paginated_history_recovery(
     state_path: &Path,
     history_path: &Path,
     plans: &[LogicalThreadHistoryRecoveryPlan],
     migration_report: &MigrationReport,
     target: &str,
+    scope: &SessionScope,
 ) -> anyhow::Result<()> {
     let state = Connection::open_with_flags(
         state_path,
@@ -2535,6 +3057,7 @@ fn verify_paginated_history_recovery(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     validate_migration_report(plans, migration_report)?;
+    verify_database_route(&state, state_path, target, scope)?;
     for logical_plan in plans {
         let mode: Option<String> = state
             .query_row(
@@ -2714,10 +3237,26 @@ enum BackupEntryKind {
     AbsentSqlite,
 }
 
+#[derive(Default)]
+struct RepairStages {
+    #[cfg(windows)]
+    paths: Vec<PathBuf>,
+}
+
+impl RepairStages {
+    // Register immediately after create_new, including failed writes and
+    // rollback. Directory polling is only necessary on Windows.
+    fn record(&mut self, _path: &Path) {
+        #[cfg(windows)]
+        self.paths.push(_path.to_owned());
+    }
+}
+
 struct RepairBackup {
     dir: PathBuf,
     entries: Vec<BackupEntry>,
-    databases: HashMap<PathBuf, RepairDatabase>,
+    stages: RepairStages,
+    databases: BTreeMap<PathBuf, RepairDatabase>,
 }
 
 struct RepairDatabase {
@@ -2738,11 +3277,22 @@ fn snapshot_sqlite_to(source: &Connection, path: &Path) -> anyhow::Result<()> {
 }
 
 impl RepairDatabase {
+    fn watch_read_only(path: &Path) -> anyhow::Result<Self> {
+        Self::watch(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?)
+    }
+
     fn open(path: &Path) -> anyhow::Result<Self> {
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        Self::watch(connection)
+    }
+
+    fn watch(connection: Connection) -> anyhow::Result<Self> {
         let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         Ok(Self {
             connection,
@@ -2785,7 +3335,112 @@ impl RepairDatabase {
     }
 }
 
+// NTFS directory enumeration can briefly expose a second temporary name even
+// after deletion has succeeded and opening that name reports NotFound. Check
+// only directories affected by this batch. Never unlink these names ourselves.
+#[cfg(windows)]
+pub(crate) fn wait_for_windows_repair_cleanup<'a>(
+    targets: impl IntoIterator<Item = &'a Path>,
+) -> std::io::Result<Option<PathBuf>> {
+    poll_windows_repair_cleanup(targets, |directory, targets| {
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+            let Some(base) = name.strip_suffix(".tmp") else {
+                continue;
+            };
+            let journal = ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+                base.strip_suffix(suffix)
+                    .is_some_and(|db| targets.contains(db))
+            });
+            // A single .tmp may also be an intentionally preserved backup.
+            // Check only the exact stage names registered by this batch.
+            if targets.contains(&name) {
+                return Ok(Some(item.path()));
+            }
+            let displaced = base
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .and_then(|name| name.rsplit_once('.'))
+                .is_some_and(|(file, id)| {
+                    id.len() == 32
+                        && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        && targets.contains(file)
+                });
+            if journal || displaced {
+                return Ok(Some(item.path()));
+            }
+        }
+        Ok(None)
+    })
+}
+
+#[cfg(windows)]
+fn poll_windows_repair_cleanup<'a>(
+    targets: impl IntoIterator<Item = &'a Path>,
+    mut scan: impl FnMut(&Path, &HashSet<String>) -> std::io::Result<Option<PathBuf>>,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut directories: HashMap<&Path, (HashSet<String>, u8)> = HashMap::new();
+    for path in targets {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            directories
+                .entry(parent)
+                .or_default()
+                .0
+                .insert(name.to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    if directories.is_empty() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    // A delayed name can appear after the first empty enumeration. Require
+    // two consecutive clear scans per directory within the same batch budget.
+    std::thread::sleep(Duration::from_millis(50));
+    let mut delay = Duration::from_millis(5);
+    loop {
+        let mut pending = None;
+        for (directory, (targets, clear)) in &mut directories {
+            if let Some(path) = scan(directory, targets)? {
+                *clear = 0;
+                pending = Some(path);
+            } else {
+                *clear += 1;
+            }
+        }
+        directories.retain(|_, (_, clear)| *clear < 2);
+        if directories.is_empty() {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // A slow first enumeration can consume the wait budget. In that
+        // case confirm a clear result immediately, without another sleep.
+        if remaining.is_zero() && pending.is_some() {
+            return Ok(pending);
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(80));
+    }
+}
+
 impl RepairBackup {
+    #[cfg(windows)]
+    fn close_windows_writes(&mut self) -> String {
+        // Rollback uses an exclusive SQLite connection. Release it before
+        // checking for the final journal unlink, not when RepairBackup drops.
+        self.databases.clear();
+        match wait_for_windows_repair_cleanup(
+            self.entries
+                .iter()
+                .map(|entry| entry.original.as_path())
+                .chain(self.stages.paths.iter().map(PathBuf::as_path)),
+        ) {
+            Ok(None) => String::new(),
+            Ok(Some(path)) => format!(" 检测到未消失的临时文件，已保留：{}。", path.display()),
+            Err(e) => format!(" 无法确认会话临时文件是否已清理：{e}。"),
+        }
+    }
+
     fn create() -> anyhow::Result<Self> {
         let dir = std::env::temp_dir().join(format!(
             "codex-tools-session-repair-{}",
@@ -2796,26 +3451,56 @@ impl RepairBackup {
         Ok(Self {
             dir,
             entries: Vec::new(),
-            databases: HashMap::new(),
+            stages: RepairStages::default(),
+            databases: BTreeMap::new(),
         })
     }
 
+    // The private backup files are independent. Only publish the ordered
+    // inventory after all workers have finished and all copies are durable.
+    fn snapshot_rollouts(&mut self, plans: &[RolloutPlan], workers: usize) -> anyhow::Result<()> {
+        let dir = &self.dir;
+        let start = self.entries.len();
+        self.entries
+            .extend(map_repair_files(plans, workers, |i, plan| {
+                let RolloutPlan::Repair {
+                    path,
+                    original_sha256,
+                    ..
+                } = plan
+                else {
+                    anyhow::bail!("无效的会话备份计划");
+                };
+                Self::snapshot_rollout(dir, start + i, path, original_sha256)
+            })?);
+        Ok(())
+    }
+
     fn add_rollout(&mut self, original: &Path, digest: &str) -> anyhow::Result<()> {
-        let backup = self.dir.join(format!("{:04}.bak", self.entries.len()));
+        let entry = Self::snapshot_rollout(&self.dir, self.entries.len(), original, digest)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    fn snapshot_rollout(
+        dir: &Path,
+        index: usize,
+        original: &Path,
+        digest: &str,
+    ) -> anyhow::Result<BackupEntry> {
+        let backup = dir.join(format!("{index:04}.bak"));
         let mut output = crate::storage::create_private_file(&backup)?;
         copy_rollout(original, &mut output, digest)?;
         output.sync_all()?;
         let digest = digest.to_owned();
-        self.entries.push(BackupEntry {
+        Ok(BackupEntry {
             original: original.to_path_buf(),
             backup,
             kind: BackupEntryKind::Bytes {
                 original_sha256: digest.clone(),
                 snapshot_sha256: digest,
             },
-        });
-        self.write_manifest()?;
-        Ok(())
+        })
     }
 
     fn database_mut(&mut self, path: &Path) -> anyhow::Result<&mut RepairDatabase> {
@@ -2832,12 +3517,16 @@ impl RepairBackup {
                 backup,
                 kind: BackupEntryKind::AbsentSqlite,
             });
-            self.write_manifest()?;
             return Ok(());
         }
         let backup = self.dir.join(format!("{:04}.sqlite", self.entries.len()));
         let database = RepairDatabase::open(original)?;
         database.snapshot_to(&backup)?;
+        // Overlap the two connections so a WAL commit between discovery and
+        // backup cannot become the starting point of a stale repair plan.
+        if let Some(prior) = self.databases.get(original) {
+            RepairDatabase::check_version(&prior.connection, prior.version)?;
+        }
         self.databases.insert(original.to_owned(), database);
         let snapshot_sha256 = file_sha256(&backup)?;
         self.entries.push(BackupEntry {
@@ -2848,19 +3537,26 @@ impl RepairBackup {
                 snapshot_sha256,
             },
         });
-        self.write_manifest()?;
         Ok(())
     }
 
-    fn restore_selected(&mut self, writes: &HashMap<PathBuf, RepairWrite>) -> anyhow::Result<()> {
+    fn restore_selected(
+        &mut self,
+        writes: &HashMap<PathBuf, RepairWrite>,
+        retained: &mut Vec<(PathBuf, String)>,
+    ) -> anyhow::Result<()> {
         let mut failures = Vec::new();
         for entry in self.entries.iter().rev() {
             let Some(written) = writes.get(&entry.original) else {
                 continue;
             };
-            if let Err(error) =
-                Self::restore_entry(entry, written, self.databases.get_mut(&entry.original))
-            {
+            if let Err(error) = Self::restore_entry(
+                entry,
+                written,
+                self.databases.get_mut(&entry.original),
+                retained,
+                &mut self.stages,
+            ) {
                 failures.push(format!("{}：{error}", entry.original.display()));
             }
         }
@@ -2874,6 +3570,8 @@ impl RepairBackup {
         entry: &BackupEntry,
         written: &RepairWrite,
         database: Option<&mut RepairDatabase>,
+        retained: &mut Vec<(PathBuf, String)>,
+        stages: &mut RepairStages,
     ) -> anyhow::Result<()> {
         match (&entry.kind, written) {
             (
@@ -2891,15 +3589,23 @@ impl RepairBackup {
                     "会话 {} 已被其他写入修改，已保留当前内容。",
                     entry.original.display()
                 );
-                anyhow::ensure!(
-                    conditional_write_with(
-                        &entry.original,
-                        FileCheck::Sha256(expected),
-                        FileCheck::Sha256(snapshot_sha256),
-                        |output| copy_rollout(&entry.backup, output, snapshot_sha256)
+                let staged = write_temporary_with(
+                    &entry.original,
+                    |p| stages.record(p),
+                    |output| {
+                        copy_rollout(&entry.backup, output, snapshot_sha256)
                             .map_err(|e| anyhow::anyhow!("备份字节哈希核验失败：{e}"))
-                    )?
-                    .confirm_publication(&entry.original),
+                    },
+                )?;
+                let publication = conditional_publish(
+                    &entry.original,
+                    staged,
+                    FileCheck::Sha256(expected),
+                    FileCheck::Sha256(snapshot_sha256),
+                    |p| stages.record(p),
+                )?;
+                anyhow::ensure!(
+                    confirm_rollout_publication(&publication, &entry.original, expected, retained),
                     "会话在回滚期间发生变化，已保留当前内容。"
                 );
             }
@@ -2918,10 +3624,14 @@ impl RepairBackup {
                     .replace_from(&entry.backup)?;
             }
             (BackupEntryKind::AbsentSqlite, RepairWrite::CreatedSqlite(expected)) => {
-                crate::storage::remove_created_file_if_unchanged(&entry.original, |path| {
-                    ensure_history_has_no_sidecars(&entry.original)?;
-                    Ok(file_sha256(path)? == *expected)
-                })?;
+                crate::storage::remove_created_file_if_unchanged(
+                    &entry.original,
+                    |p| stages.record(p),
+                    |path| {
+                        ensure_history_has_no_sidecars(&entry.original)?;
+                        Ok(file_sha256(path)? == *expected)
+                    },
+                )?;
             }
             _ => anyhow::bail!("修复写入与备份类型不匹配"),
         }
@@ -2976,17 +3686,23 @@ fn verify_repair_commit(
     target: &str,
     scope: &SessionScope,
     backup: &RepairBackup,
+    workers: usize,
 ) -> anyhow::Result<()> {
-    for (path, write) in writes {
-        if let RepairWrite::Rollout(expected) = write {
-            let current = verify_rollout_route(path, target)?;
-            anyhow::ensure!(
-                current == *expected,
-                "会话 {} 已被其他写入修改，已保留当前内容。",
-                path.display()
-            );
-        }
-    }
+    let rollouts = writes
+        .iter()
+        .filter_map(|(path, write)| match write {
+            RepairWrite::Rollout(expected) => Some((path, expected)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    map_repair_files(&rollouts, workers, |_, &(path, expected)| {
+        anyhow::ensure!(
+            verify_rollout_route(path, target)? == *expected,
+            "会话 {} 已被其他写入修改，已保留当前内容。",
+            path.display()
+        );
+        Ok(())
+    })?;
     for (path, _, _) in database_plans {
         let db = backup
             .databases
@@ -3099,7 +3815,7 @@ fn verify_database_route(
     target: &str,
     scope: &SessionScope,
 ) -> anyhow::Result<()> {
-    let Some((table, id, columns)) = session_table(db)? else {
+    let Some((table, id, columns)) = session_table(db, true)? else {
         anyhow::bail!("会话数据库格式在写入后发生变化");
     };
     for ids in scope.eligible_ids().chunks(900) {
@@ -3147,7 +3863,9 @@ fn eligible_database_ids(
         let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
             row.get::<_, String>(0)
         })?;
-        output.extend(rows.flatten());
+        for row in rows {
+            output.push(row?);
+        }
     }
     Ok(output)
 }
@@ -3156,11 +3874,12 @@ fn eligible_database_changes(
     db: &Connection,
     table: &str,
     id_column: &str,
+    has_model: bool,
     target: &str,
     scope: &SessionScope,
 ) -> anyhow::Result<Vec<String>> {
     let mut output = Vec::new();
-    let model_change = if table_columns(db, table)?.contains("model") {
+    let model_change = if has_model {
         " OR model IS NOT NULL"
     } else {
         ""
@@ -3180,23 +3899,25 @@ fn eligible_database_changes(
         params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
         let mut statement = db.prepare(&sql)?;
         let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
-        output.extend(rows.flatten());
+        for row in rows {
+            output.push(row?);
+        }
     }
     Ok(output)
 }
 
-fn preflight_database(path: &Path, target: &str, scope: &SessionScope) -> anyhow::Result<usize> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let Some((table, id, columns)) = session_table(&db)? else {
+fn preflight_database(
+    db: &Connection,
+    target: &str,
+    scope: &SessionScope,
+) -> anyhow::Result<usize> {
+    let Some((table, id, columns)) = session_table(db, true)? else {
         anyhow::bail!("未知的 Codex 会话数据库结构（未找到 threads/local_thread_catalog 表）");
     };
     if !columns.contains("model_provider") {
         anyhow::bail!("会话数据库格式不受支持，缺少 model_provider 列");
     }
-    Ok(eligible_database_changes(&db, table, id, target, scope)?.len())
+    Ok(eligible_database_changes(db, table, id, columns.contains("model"), target, scope)?.len())
 }
 
 fn repair_database_commit(
@@ -3211,14 +3932,14 @@ fn repair_database_commit(
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     RepairDatabase::check_version(&transaction, database.version)?;
-    let Some((table, id, columns)) = session_table(&transaction)? else {
+    let Some((table, id, columns)) = session_table(&transaction, true)? else {
         anyhow::bail!("未知的 Codex 会话数据库结构（未找到 threads/local_thread_catalog 表）");
     };
     if !columns.contains("model_provider") {
         anyhow::bail!("会话数据库格式不受支持，缺少 model_provider 列");
     }
-    let ids = eligible_database_changes(&transaction, table, id, target, scope)?;
     let clears_model = columns.contains("model");
+    let ids = eligible_database_changes(&transaction, table, id, clears_model, target, scope)?;
     let mut rows = 0;
     for ids in ids.chunks(900) {
         if !may_write()? {
@@ -3256,21 +3977,67 @@ fn repair_database_commit(
 
 /// 激活修复只处理真正保存会话的数据库。`state_5.sqlite` 是根状态库，若它存在
 /// 却无法识别为会话表则必须 fail closed；sqlite 目录中的辅助库可安全跳过。
-fn repair_database_paths(codex_home: &Path, paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+fn repair_scope(
+    codex_home: &Path,
+    paths: &[PathBuf],
+    rollouts: &[PathBuf],
+) -> anyhow::Result<(SessionScope, BTreeMap<PathBuf, RepairDatabase>)> {
     let root_state = codex_home.join("state_5.sqlite");
-    let mut output = Vec::new();
+    let mut databases = BTreeMap::new();
+    let mut facts = ScopeFacts::default();
     for path in paths {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        if session_table(&db)?.is_some() {
-            output.push(path.clone());
+        // data_version is connection-local. Start watching before the first
+        // scope query, even if every route in this database already matches.
+        let db = RepairDatabase::watch_read_only(path)?;
+        collect_database_scope(&db.connection, &mut facts, true)?;
+        if session_table(&db.connection, true)?.is_some() {
+            databases.insert(path.clone(), db);
         } else if path == &root_state {
             anyhow::bail!("未知的 Codex 会话数据库结构（未找到 threads/local_thread_catalog 表）");
         }
     }
-    Ok(output)
+    Ok((complete_session_scope(facts, rollouts, true)?, databases))
+}
+
+fn check_database_versions(
+    home: &Path,
+    candidates: &[PathBuf],
+    databases: &BTreeMap<PathBuf, RepairDatabase>,
+    expected_history: Option<(&Path, bool)>,
+) -> anyhow::Result<()> {
+    // A newly created catalog has no connection on which to observe data_version.
+    anyhow::ensure!(
+        database_candidates(home, true)? == candidates,
+        "会话数据库列表在修复期间发生变化，已停止修复。"
+    );
+    // An initially unrelated SQLite file may have gained a session table.
+    // Ordinary writes to auxiliary tables do not invalidate a repair.
+    for path in candidates
+        .iter()
+        .filter(|path| !databases.contains_key(*path))
+    {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        anyhow::ensure!(
+            session_table(&db, true)?.is_none(),
+            "会话数据库列表在修复期间发生变化，已停止修复。"
+        );
+    }
+    if let Some((path, expected)) = expected_history {
+        anyhow::ensure!(
+            path.try_exists()? == expected,
+            "历史投影库在修复期间出现或消失，已保留当前内容。"
+        );
+        if !expected {
+            ensure_history_has_no_sidecars(path)?;
+        }
+    }
+    for database in databases.values() {
+        RepairDatabase::check_version(&database.connection, database.version)?;
+    }
+    Ok(())
 }
 
 fn repair_with_history_mode_and_guard_with_paths(
@@ -3359,9 +4126,74 @@ fn routing_record(line: &[u8]) -> serde_json::Result<Option<Value>> {
 fn analyze_rollout_metadata_in_place(
     path: &Path,
     target: &str,
+    output: impl Write,
+) -> anyhow::Result<RolloutAnalysis> {
+    analyze_routing(rollout_reader(path)?, target, None, output)
+}
+
+struct RoutingVerification<'a> {
+    published: &'a str,
+    preserved_header: Sha256,
+    preserved_tail: Option<[Sha256; 2]>,
+}
+
+// Verify a changed ledger prefix without writing a file. Reversing just the
+// managed routing edits must reproduce the *entire* previously recorded prefix.
+pub(crate) fn is_routing_only_change(
+    path: &Path,
+    length: u64,
+    previous: &str,
+    published: &str,
+    expected: &str,
+    current: &str,
+) -> bool {
+    let reverse = match (previous, published) {
+        ("openai", "custom") | ("custom", "openai") => previous,
+        // The last settings can already be custom without any custom usage.
+        ("custom", "custom") => "openai",
+        _ => return false,
+    };
+    let Ok(reader) = rollout_reader(path) else {
+        return false;
+    };
+    // A header can already name the published provider while every turn
+    // used the previous one. Verify that exact alternative in the same pass.
+    let mut proof = RoutingVerification {
+        published,
+        preserved_header: Sha256::new(),
+        preserved_tail: (previous == published).then(Default::default),
+    };
+    analyze_routing(
+        reader.take(length),
+        reverse,
+        Some(&mut proof),
+        std::io::sink(),
+    )
+    .ok()
+    .and_then(|analysis| analysis.write)
+    .is_some_and(|write| {
+        !write.changes_layout
+            && write.original_sha256 == current
+            && match proof.preserved_tail {
+                Some(tails) => tails
+                    .into_iter()
+                    .any(|hash| format!("{:x}", hash.finalize()) == expected),
+                None => {
+                    write.repaired_sha256 == expected
+                        || format!("{:x}", proof.preserved_header.finalize()) == expected
+                }
+            }
+    })
+}
+
+fn analyze_routing(
+    input: impl BufRead,
+    target: &str,
+    mut verification: Option<&mut RoutingVerification<'_>>,
     mut output: impl Write,
 ) -> anyhow::Result<RolloutAnalysis> {
-    let mut lines = RolloutLines::new(rollout_reader(path)?);
+    let published = verification.as_ref().map(|proof| proof.published);
+    let mut lines = RolloutLines::new(input);
     let mut original = Sha256::new();
     let mut repaired = Sha256::new();
     let target_bytes = target.as_bytes();
@@ -3370,19 +4202,46 @@ fn analyze_rollout_metadata_in_place(
     let mut changes_layout = false;
     while let Some(segment) = lines.next()? {
         original.update(segment);
-        let mut emit = |bytes: &[u8]| -> std::io::Result<()> {
-            repaired.update(bytes);
-            output.write_all(bytes)
-        };
         let line = segment.strip_suffix(b"\n").unwrap_or(segment);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(record) = routing_record(line)
-            .map_err(|error| anyhow::anyhow!("未知 JSONL 结构，拒绝原位写入：{error}"))?
-        else {
+        let record = routing_record(line)
+            .map_err(|error| anyhow::anyhow!("未知 JSONL 结构，拒绝原位写入：{error}"))?;
+        let record_type = record.as_ref().and_then(|r| r.get("type")?.as_str());
+        let fields = record
+            .as_ref()
+            .map(provider_metadata_fields)
+            .unwrap_or_default();
+        let mut alternate = verification.as_deref_mut().map(|proof| {
+            if let Some(tails) = &mut proof.preserved_tail {
+                // Only thread_settings_applied events expose routing fields.
+                // Keep the last setting and suffix byte-for-byte for both
+                // possible headers, using the hashes just before this line.
+                if record_type == Some("event_msg") && !fields.is_empty() {
+                    tails[0].clone_from(&repaired);
+                    tails[1].clone_from(&proof.preserved_header);
+                }
+                for hash in tails {
+                    hash.update(segment);
+                }
+            }
+            &mut proof.preserved_header
+        });
+        if record_type == Some("session_meta") && session_meta_count == 0 {
+            if let Some(hash) = alternate.take() {
+                hash.update(segment);
+            }
+        }
+        let mut emit = |bytes: &[u8]| -> std::io::Result<()> {
+            repaired.update(bytes);
+            if let Some(hash) = &mut alternate {
+                hash.update(bytes);
+            }
+            output.write_all(bytes)
+        };
+        let Some(record) = record.as_ref() else {
             emit(segment)?;
             continue;
         };
-        let record_type = record.get("type").and_then(Value::as_str);
         if record_type == Some("session_meta") {
             session_meta_count += 1;
             if record
@@ -3396,7 +4255,6 @@ fn analyze_rollout_metadata_in_place(
         // legacy rollout 的 turn_context 和 thread_settings_applied 记录经常
         // 没有 provider 字段；它们仍是合法历史，不能因为缺少可更新字段而
         // 阻断整个会话。session_meta 则必须包含 provider，才能确认路由目标。
-        let fields = provider_metadata_fields(&record);
         if fields.is_empty() {
             if record_type == Some("session_meta") {
                 anyhow::bail!("session_meta 缺少可原位更新的 model_provider 字段");
@@ -3415,6 +4273,9 @@ fn analyze_rollout_metadata_in_place(
         }
         let mut patches = Vec::new();
         for (field, provider) in fields {
+            if published.is_some_and(|expected| expected != provider) {
+                anyhow::bail!("会话未统一切换到目标服务商");
+            }
             let (value_start, value_end) = unique_json_string_field_range(line, field)
                 .ok_or_else(|| anyhow::anyhow!("会话元数据结构未知，拒绝原位写入"))?;
             let current = &line[value_start..value_end];
@@ -3555,7 +4416,7 @@ pub fn list_database_sessions_from_paths(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let Some((table, id, columns)) = session_table(&db)? else {
+        let Some((table, id, columns)) = session_table(&db, false)? else {
             continue;
         };
         let title = choose(&columns, &["title", "display_title"], "''");
@@ -3590,60 +4451,100 @@ pub fn list_database_sessions_from_paths(
     Ok(sessions)
 }
 
-pub fn rollout_files(codex_home: &Path) -> Vec<PathBuf> {
-    let mut output = crate::storage::codex_rollout_walks(codex_home)
-        .flat_map(|walk| {
-            walk.into_iter()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| entry.into_path())
-                .filter(|path| {
-                    path.extension()
-                        .is_some_and(|extension| extension == "jsonl")
-                })
+// Browsing keeps readable entries. A repair needs a complete inventory.
+pub fn rollout_files(home: &Path) -> Vec<PathBuf> {
+    rollout_candidates(home, false).unwrap_or_default()
+}
+
+fn rollout_candidates(home: &Path, strict: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in crate::storage::codex_rollout_walks(home).flatten() {
+        let entry = if strict {
+            crate::storage::optional_rollout_entry(entry)?
+        } else {
+            entry.ok()
+        };
+        let Some(entry) = entry else { continue };
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+        {
+            paths.push(entry.into_path());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+pub fn database_paths(home: &Path) -> Vec<PathBuf> {
+    database_candidates(home, false).unwrap_or_default()
+}
+
+fn configured_sqlite_home(home: &Path, strict: bool) -> anyhow::Result<Option<PathBuf>> {
+    let doc = crate::codex::read_config_document(home)?;
+    doc.get("sqlite_home")
+        .map(|item| {
+            item.as_str()
+                .filter(|s| !strict || !s.trim().is_empty())
+                .map(PathBuf::from)
+                .context("sqlite_home 必须是非空路径字符串")
         })
-        .collect::<Vec<_>>();
-    // 确定性处理顺序：修复/回滚按路径排序写入，避免不同平台文件系统迭代
-    // 顺序不一致导致写序与回滚行为差异（例如外部写入目标被意外覆盖）。
-    output.sort();
-    output.dedup();
-    output
+        .transpose()
 }
 
-pub fn database_paths(codex_home: &Path) -> Vec<PathBuf> {
-    let mut output = vec![];
-    let root_database = codex_home.join("state_5.sqlite");
-    if root_database.is_file() {
-        output.push(root_database);
+fn database_candidates(home: &Path, strict: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let state = home.join("state_5.sqlite");
+    match fs::metadata(&state) {
+        Ok(metadata) if metadata.is_file() => paths.push(state),
+        Ok(_) if strict => anyhow::bail!("会话数据库路径不是文件"),
+        Err(e) if strict && e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
-    collect_databases(&codex_home.join("sqlite"), &mut output);
-    if let Some(path) = std::env::var_os("CODEX_SQLITE_HOME") {
-        collect_databases(&PathBuf::from(path), &mut output);
-    }
-    let config = fs::read_to_string(codex_home.join("config.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
-    if let Some(path) = config
-        .as_ref()
-        .and_then(|doc| doc.get("sqlite_home"))
-        .and_then(toml_edit::Item::as_str)
-    {
-        collect_databases(&PathBuf::from(path), &mut output);
-    }
-    output.sort();
-    output.dedup();
-    output
-}
 
-fn collect_databases(path: &Path, output: &mut Vec<PathBuf>) {
-    if path.is_file() {
-        output.push(path.to_path_buf());
-    } else if let Ok(entries) = fs::read_dir(path) {
-        output.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "db" || extension == "sqlite")
-        }));
+    let default = home.join("sqlite");
+    let mut roots = BTreeSet::new();
+    if !strict || default.try_exists()? {
+        roots.insert(default);
     }
+    roots.extend(std::env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from));
+    let configured = configured_sqlite_home(home, strict);
+    roots.extend(if strict {
+        configured?
+    } else {
+        configured.unwrap_or_default()
+    });
+    for root in roots {
+        let entries = match fs::metadata(&root) {
+            Ok(meta) if meta.is_file() => {
+                paths.push(root);
+                continue;
+            }
+            Ok(_) => fs::read_dir(&root),
+            Err(_) if !strict => fs::read_dir(&root),
+            Err(error) => Err(error),
+        };
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(_) if !strict => continue,
+            Err(e) => anyhow::bail!("无法访问 sqlite_home 路径 {}：{e}", root.display()),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(_) if !strict => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "db" || ext == "sqlite")
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -3654,7 +4555,7 @@ fn repair_database(
     may_write: &mut impl FnMut() -> Result<bool, AppError>,
 ) -> anyhow::Result<Option<usize>> {
     let mut db = Connection::open(path)?;
-    let Some((table, id, columns)) = session_table(&db)? else {
+    let Some((table, id, columns)) = session_table(&db, true)? else {
         return Ok(Some(0));
     };
     if !columns.contains("model_provider") {
@@ -3663,7 +4564,7 @@ fn repair_database(
     if !may_write()? {
         return Ok(None);
     }
-    let ids = eligible_database_changes(&db, table, id, target, scope)?;
+    let ids = eligible_database_changes(&db, table, id, columns.contains("model"), target, scope)?;
     let transaction = db.transaction()?;
     let mut rows = 0;
     for ids in ids.chunks(900) {
@@ -3693,7 +4594,7 @@ fn inspect_database(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let Some((table, id, columns)) = session_table(&db)? else {
+    let Some((table, id, columns)) = session_table(&db, false)? else {
         return Ok(None);
     };
     if !columns.contains("model_provider") {
@@ -3732,9 +4633,10 @@ struct DatabaseInspection {
 
 fn session_table(
     db: &Connection,
+    strict: bool,
 ) -> anyhow::Result<Option<(&'static str, &'static str, HashSet<String>)>> {
     for (table, id) in [("threads", "id"), ("local_thread_catalog", "thread_id")] {
-        let columns = table_columns(db, table)?;
+        let columns = table_columns_with_policy(db, table, strict)?;
         if columns.contains(id) {
             return Ok(Some((table, id, columns)));
         }
@@ -3743,11 +4645,23 @@ fn session_table(
 }
 
 fn table_columns(db: &Connection, table: &str) -> anyhow::Result<HashSet<String>> {
+    table_columns_with_policy(db, table, true)
+}
+
+fn table_columns_with_policy(
+    db: &Connection,
+    table: &str,
+    strict: bool,
+) -> anyhow::Result<HashSet<String>> {
+    // Only internal table names are used. PRAGMA still works if the profile
+    // contains a user table named pragma_table_info.
     let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
-    Ok(statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .collect())
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    if strict {
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    } else {
+        Ok(rows.flatten().collect())
+    }
 }
 
 fn choose<'a>(columns: &HashSet<String>, names: &'a [&'a str], fallback: &'a str) -> &'a str {
@@ -3844,11 +4758,11 @@ mod tests {
     fn assert_no_repair_residue(home: &Path) {
         let residue = WalkDir::new(home)
             .into_iter()
-            .flatten()
+            .map(|entry| entry.expect("无法枚举修复后的目录"))
             .map(|entry| entry.path().to_path_buf())
             .filter(|path| {
                 path.file_name().is_some_and(|name| {
-                    let name = name.to_string_lossy();
+                    let name = name.to_string_lossy().to_ascii_lowercase();
                     name.contains("pending") || name.ends_with(".tmp")
                 })
             })
@@ -4186,6 +5100,8 @@ mod tests {
             .unwrap();
         assert_eq!(result.files_scanned, file_count);
         assert_eq!(result.files_modified, file_count);
+        assert!(result.repair_complete && result.verification_passed);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         println!(
             "measured scenario={scenario} files={file_count} engine_elapsed_ms={} wall_elapsed_ms={}",
             result.elapsed_ms,
@@ -4212,27 +5128,162 @@ mod tests {
         let command =
             codex_history_migration_command(temp.path(), Some(app.to_str().unwrap()), &plans)
                 .unwrap();
-        if let Some(configured) = std::env::var_os("CODEX_BIN") {
-            assert_eq!(command.get_program(), configured);
-        } else {
-            assert_eq!(
-                fs::canonicalize(command.get_program()).unwrap(),
-                fs::canonicalize(cli).unwrap()
-            );
-        }
-        assert!(
-            command
-                .get_args()
-                .any(|argument| argument == "--thread" || argument == "thread-one")
+        // Migration always uses the configured desktop's CLI. CODEX_BIN and
+        // PATH are only supported by the generic CLI resolver.
+        assert_eq!(
+            fs::canonicalize(command.get_program()).unwrap(),
+            fs::canonicalize(cli).unwrap()
         );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--thread", "thread-one"])
+        );
+        assert_eq!(command.get_current_dir(), Some(temp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn history_migration_checks_full_utf16_command_before_spawn() {
+        let mut command = std::process::Command::new("a.exe");
+        // 2 quotes + 5 program characters + space + 32,758 units + NUL.
+        command.arg("🚀".repeat(16_379));
+        check_migration_command_length(&command).unwrap();
+        command.arg("x");
+        assert!(check_migration_command_length(&command).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let app = migration_app_fixture(&temp);
+        let plans = (0..720)
+            .map(|i| {
+                single_recovery_plan(
+                    &format!("00000000-0000-7000-8000-{i:012}"),
+                    "rollout",
+                    temp.path().join("rollout.jsonl"),
+                    false,
+                )
+            })
+            .collect::<Vec<_>>();
+        let error = codex_history_migration_command(temp.path(), app.to_str(), &plans).unwrap_err();
+        assert!(error.to_string().contains("Windows 长度限制"));
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn inherited_migration_pipes_do_not_hold_readers_after_cli_exit() {
+        const FIXTURE: &str = "CODEX_TOOLS_PIPE_FIXTURE";
+        let fixture = |mode: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact",
+                "provider_sync::tests::inherited_migration_pipes_do_not_hold_readers_after_cli_exit",
+                "--nocapture"]).env(FIXTURE,mode);
+            command
+        };
+        match std::env::var(FIXTURE).as_deref() {
+            Ok("parent") => {
+                // Deliberately exit before the helper that inherited our pipe writers.
+                let holder = if Path::new("silent").exists() {
+                    "silent"
+                } else {
+                    "holder"
+                };
+                drop(fixture(holder).spawn().unwrap());
+                return;
+            }
+            Ok("silent") => {
+                // The first write after cancellation must already see closed
+                // readers. Repeated writes could mask a stuck blocking read.
+                let end = Instant::now() + Duration::from_secs(12);
+                while !Path::new("probe").exists() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let out = std::io::stdout().write_all(b".\n");
+                let err = std::io::stderr().write_all(b".\n");
+                if out.is_err() && err.is_err() {
+                    fs::write("closed", b"").unwrap();
+                }
+                fs::write("done", b"").unwrap();
+                return;
+            }
+            Ok("holder") => {
+                let end = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < end && !Path::new("release").exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let output_closed = std::io::stdout().write_all(b".\n").is_err();
+                    let error_closed = std::io::stderr().write_all(&[b'e'; 4096]).is_err();
+                    if output_closed && error_closed {
+                        fs::write("closed", b"").unwrap();
+                        break;
+                    }
+                }
+                fs::write("done", b"").unwrap();
+                return;
+            }
+            _ => {}
+        }
+        for silent in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            if silent {
+                fs::write(temp.path().join("silent"), b"").unwrap();
+            }
+            let mut command = fixture("parent");
+            command.current_dir(temp.path());
+            let result = migration_output(command, Duration::from_secs(8), 4096);
+            fs::write(temp.path().join("probe"), b"").unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !temp.path().join("done").exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            fs::write(temp.path().join("release"), b"").unwrap();
+            assert!(result.unwrap_err().to_string().contains("管道"));
+            assert!(temp.path().join("closed").is_file(), "silent={silent}");
+        }
+    }
+
+    #[test]
+    fn migration_output_bounds_both_pipes_and_stops_hung_processes() {
+        const FIXTURE: &str = "CODEX_TOOLS_MIGRATION_PROCESS_FIXTURE";
+        if let Ok(mode) = std::env::var(FIXTURE) {
+            if mode == "hang" {
+                std::thread::sleep(Duration::from_secs(30));
+            } else {
+                std::io::stderr()
+                    .write_all(&vec![b'e'; 256 * 1024])
+                    .unwrap();
+                std::io::stdout()
+                    .write_all(&vec![b'o'; 256 * 1024])
+                    .unwrap();
+            }
+            return;
+        }
+        let fixture = |mode: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "provider_sync::tests::migration_output_bounds_both_pipes_and_stops_hung_processes",
+                "--nocapture",
+            ]).env(FIXTURE, mode);
+            command
+        };
+        let output =
+            migration_output(fixture("write"), Duration::from_secs(10), 512 * 1024).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.len() >= 256 * 1024);
+        assert_eq!(output.stderr.len(), 16 * 1024);
+        let oversized =
+            migration_output(fixture("write"), Duration::from_secs(10), 1024).unwrap_err();
+        assert!(oversized.to_string().contains("超过大小限制"));
+        let started = Instant::now();
+        let hung = migration_output(fixture("hang"), Duration::from_millis(250), 1024).unwrap_err();
+        assert!(hung.to_string().contains("超时"));
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[cfg(windows)]
     #[test]
     fn history_migration_command_reports_missing_configured_cli() {
-        if std::env::var_os("CODEX_BIN").is_some() {
-            return;
-        }
         let temp = tempfile::tempdir().unwrap();
         let app = temp.path().join("Custom/Codex.exe");
         fs::create_dir_all(app.parent().unwrap()).unwrap();
@@ -4249,6 +5300,608 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("无法定位 Codex 内置 CLI"));
         assert!(error.to_string().contains("resources"));
+    }
+
+    #[test]
+    fn read_only_scope_retains_legacy_utf8_and_json_handling() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout-test.jsonl");
+        let files = std::slice::from_ref(&path);
+        let header = r#"{"type":"session_meta","payload":{"id":"local"}}"#;
+        fs::write(&path, format!("not-json\n{header}")).unwrap();
+        assert!(session_scope(&[], files).unwrap().contains("local"));
+        assert!(session_scope_with_policy(&[], files, true).is_err());
+        fs::write(&path, [b"\xff\n".as_slice(), header.as_bytes()].concat()).unwrap();
+        assert!(session_scope(&[], files).is_err());
+        assert!(session_scope_with_policy(&[], files, true).is_err());
+    }
+
+    #[test]
+    fn discovery_keeps_browsing_tolerant_and_repairs_strict() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let sqlite = home.join("sqlite");
+        fs::create_dir(&sqlite).unwrap();
+        let archived = home.join("archived_sessions");
+        fs::create_dir(&archived).unwrap();
+        let rollout = archived.join("a.jsonl");
+        fs::write(&rollout, b"").unwrap();
+        fs::write(archived.join("b.txt"), b"").unwrap();
+        fs::write(sqlite.join("ignored.tmp"), b"").unwrap();
+        let db = sqlite.join("a.db");
+        fs::write(&db, b"").unwrap();
+        let config = home.join("config.toml");
+        fs::write(&config, format!("sqlite_home = '{}'", sqlite.display())).unwrap();
+        let browsing = database_paths(home);
+        assert_eq!(browsing.iter().filter(|p| **p == db).count(), 1);
+        assert_eq!(database_candidates(home, true).unwrap(), browsing);
+        assert_eq!(
+            rollout_candidates(home, true).unwrap(),
+            vec![rollout.clone()]
+        );
+        fs::write(home.join("sessions"), b"not a directory").unwrap();
+        assert_eq!(rollout_files(home), vec![rollout]);
+        assert!(rollout_candidates(home, true).is_err());
+        for invalid in ["sqlite_home = [", "sqlite_home = 1", "sqlite_home = ''"] {
+            fs::write(&config, invalid).unwrap();
+            assert_eq!(database_paths(home), browsing);
+            assert!(database_candidates(home, true).is_err());
+        }
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE pragma_table_info(x); CREATE TABLE threads(id TEXT,model TEXT);",
+            )
+            .unwrap();
+        for strict in [true, false] {
+            let (name, _, columns) = session_table(&connection, strict).unwrap().unwrap();
+            assert_eq!(name, "threads");
+            assert!(columns.contains("model"));
+        }
+    }
+
+    #[test]
+    fn database_discovery_uses_the_config_limit_and_redacts_parse_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        let local = home.join("state_5.sqlite");
+        let extra = home.join("configured.db");
+        fs::write(&local, []).unwrap();
+        fs::write(&extra, []).unwrap();
+        let browsing = database_paths(home);
+        assert!(browsing.contains(&local) && !browsing.contains(&extra));
+        let mut contents = format!("sqlite_home = '{}'\n#", extra.display()).into_bytes();
+        contents.resize(2 * 1024 * 1024, b'x');
+        fs::write(&config, &contents).unwrap();
+        assert!(database_candidates(home, true).unwrap().contains(&extra));
+
+        contents.push(b'x');
+        fs::write(&config, &contents).unwrap();
+        assert_eq!(database_paths(home), browsing);
+        assert!(
+            database_candidates(home, true)
+                .unwrap_err()
+                .to_string()
+                .contains("2 MB")
+        );
+        fs::write(&config, "sqlite_home = ['private-fixture'").unwrap();
+        assert_eq!(database_paths(home), browsing);
+        let error = database_candidates(home, true).unwrap_err().to_string();
+        assert!(error.contains("config.toml") && !error.contains("private-fixture"));
+    }
+
+    #[test]
+    fn repair_rejects_invalid_root_catalog_or_explicit_database_location() {
+        for case in ["root", "catalog", "sqlite_home"] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE threads(id TEXT, model_provider TEXT, archived INTEGER);
+                INSERT INTO threads VALUES('ok','openai',1);",
+            )
+            .unwrap();
+            match case {
+                "root" => fs::write(home.join("sessions"), "not a directory").unwrap(),
+                "catalog" => db
+                    .execute_batch("CREATE TABLE local_thread_catalog(thread_id TEXT);")
+                    .unwrap(),
+                _ => fs::write(
+                    home.join("config.toml"),
+                    format!("sqlite_home = '{}'", home.join("missing").display()),
+                )
+                .unwrap(),
+            }
+            assert!(repair(home, "custom").is_err(), "{case}");
+            assert_eq!(
+                db.query_row("SELECT model_provider FROM threads", [], |row| row
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "openai"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_repair_scope_never_commits_other_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("sessions")).unwrap();
+        let path = home.join("sessions/rollout-test.jsonl");
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT, model_provider TEXT, archived INTEGER);
+            INSERT INTO threads VALUES('ok','openai',0);",
+        )
+        .unwrap();
+        for invalid in ["{", "{}", r#"{"type":"session_meta","payload":{"id":""}}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(repair(home, "custom").is_err());
+            assert_eq!(
+                db.query_row("SELECT model_provider FROM threads", [], |row| row
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "openai"
+            );
+        }
+        let original = r#"{"type":"session_meta","payload":{"id":"ok","model_provider":"openai"}}"#;
+        fs::write(&path, original).unwrap();
+        db.execute_batch("INSERT INTO threads VALUES('other','openai','corrupt');")
+            .unwrap();
+        assert!(repair(home, "custom").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn repair_reads_complete_large_metadata_before_deciding_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("sessions")).unwrap();
+        let path = home.join("sessions/rollout-large.jsonl");
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":"large","model_provider":"openai","text":"a".repeat(MAX_ROLLOUT_SCAN_BYTES as usize)}});
+        fs::write(&path, header.to_string()).unwrap();
+        repair(home, "custom").unwrap();
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["payload"]["model_provider"], "custom");
+    }
+
+    fn repair_catalog(path: &Path, rows: &str) {
+        Connection::open(path).unwrap().execute_batch(&format!(
+            "CREATE TABLE local_thread_catalog(thread_id TEXT, host_id TEXT, source_kind TEXT, missing_candidate INTEGER, model_provider TEXT DEFAULT 'openai');
+             CREATE TABLE local_thread_catalog_hosts(id TEXT, host_kind TEXT);
+             INSERT INTO local_thread_catalog_hosts VALUES('host','local'),('other','remote');
+             INSERT INTO local_thread_catalog(thread_id,host_id,source_kind,missing_candidate) VALUES {rows};"
+        )).unwrap();
+    }
+
+    #[test]
+    fn strict_scope_rejects_incomplete_or_conflicting_catalog_before_writes() {
+        for row in [
+            "('bad','unknown','local',0)",
+            "('bad','host','local','bad')",
+            "('bad','host','local',2)",
+            "('bad','host','local',NULL)",
+            "('active','other','local',0)",
+            "('active','host','local',1)",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let db = home.join("state_5.sqlite");
+            repair_catalog(&db, &format!("('active','host','local',0),{row}"));
+            let path = home.join("sessions/active.jsonl");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            let original =
+                r#"{"type":"session_meta","payload":{"id":"active","model_provider":"openai"}}"#;
+            fs::write(&path, original).unwrap();
+            assert!(session_scope(&[db], &[]).is_ok());
+            let manifest = home.join("manifest.json");
+            let error = repair_after_connection_switch_preserving_history_with_guard_at(
+                home,
+                "custom",
+                Some(&manifest),
+                || Ok(true),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("无法确定本地会话范围"),
+                "{row}: {error}"
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+            assert!(!manifest.exists());
+        }
+    }
+
+    #[test]
+    fn strict_scope_rejects_invalid_legacy_ids_and_archive_flags_before_writes() {
+        for (id, archived, with_catalog) in [
+            ("", "0", false),
+            ("  ", "1", false),
+            ("outside", "2", true),
+            ("outside", "-1", true),
+            ("outside", "NULL", false),
+            ("outside", "'invalid'", false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let path = home.join("state_5.sqlite");
+            if with_catalog {
+                repair_catalog(&path, "('ok','host','local',0)");
+            }
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE threads(id TEXT, archived INTEGER, model_provider TEXT);
+                 INSERT INTO threads VALUES ('ok',0,'openai'),('{id}',{archived},'openai');"
+            ))
+            .unwrap();
+            let browsed = session_scope(std::slice::from_ref(&path), &[]).unwrap();
+            assert_eq!(browsed.root_archived("ok"), Some(false));
+            let manifest = home.join("manifest.json");
+            let error = repair_after_connection_switch_preserving_history_with_guard_at(
+                home,
+                "custom",
+                Some(&manifest),
+                || Ok(true),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("无法确定本地会话范围"),
+                "{error}"
+            );
+            let untouched: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM threads WHERE model_provider='openai'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(untouched, 2);
+            assert!(!manifest.exists());
+        }
+    }
+
+    #[test]
+    fn strict_scope_keeps_independent_legacy_roots_and_repairs_both_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let state = home.join("state_5.sqlite");
+        let legacy = home.join("sqlite/old.db");
+        fs::create_dir(home.join("sqlite")).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        repair_catalog(
+            &state,
+            "('a','host','local',0),('deleted','host','local',1)",
+        );
+        Connection::open(&legacy)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT);
+             INSERT INTO threads VALUES('b','openai'),('deleted','openai');",
+            )
+            .unwrap();
+        let paths = ["a", "b", "deleted", "unlisted"].map(|id| {
+            let path = home.join(format!("sessions/{id}.jsonl"));
+            fs::write(&path, format!("{}\n", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}))).unwrap();
+            path
+        });
+        for dbs in [[state.clone(), legacy.clone()], [legacy, state]] {
+            let scope = session_scope_with_policy(&dbs, &paths, true).unwrap();
+            assert_eq!(scope.eligible_ids(), ["a", "b"]);
+        }
+        let result = repair_after_connection_switch_preserving_history_with_guard_at(
+            home,
+            "custom",
+            Some(&home.join("manifest.json")),
+            || Ok(true),
+        )
+        .unwrap();
+        assert!(result.repair_complete);
+        assert_eq!((result.files_modified, result.rows_updated), (2, 2));
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read_to_string(path).unwrap().contains("custom"), i < 2);
+        }
+    }
+
+    #[test]
+    fn strict_scope_rejects_unreachable_local_catalog_entries_before_writes() {
+        for parent in ["a", "missing", "deleted"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            repair_catalog(
+                &home.join("state_5.sqlite"),
+                "('a','host','local',0),('other','host','local',0),('deleted','host','local',1)",
+            );
+            fs::create_dir(home.join("sessions")).unwrap();
+            let path = home.join("sessions/a.jsonl");
+            let original = serde_json::json!({"type":"session_meta","payload":{"id":"a","source":{"parent_thread_id":parent},"model_provider":"openai"}}).to_string();
+            fs::write(&path, &original).unwrap();
+            let manifest = home.join("manifest.json");
+            let error = repair_after_connection_switch_preserving_history_with_guard_at(
+                home,
+                "custom",
+                Some(&manifest),
+                || Ok(true),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("无法确定本地会话范围"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+            assert!(!manifest.exists());
+        }
+    }
+
+    #[test]
+    fn strict_scope_never_reopens_excluded_ids_from_a_legacy_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let state = home.join("state_5.sqlite");
+        let legacy = home.join("sqlite/old.db");
+        fs::create_dir(home.join("sqlite")).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        repair_catalog(
+            &state,
+            "('active','host','local',0),('deleted','host','local',1),
+                                ('remote','other','local',0),('web','host','chatgpt',0)",
+        );
+        let ids = [
+            "active",
+            "deleted",
+            "remote",
+            "web",
+            "child",
+            "payload-parent",
+            "root-parent",
+        ];
+        for db in [&state, &legacy] {
+            let conn = Connection::open(db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, model_provider TEXT);",
+            )
+            .unwrap();
+            for id in ids {
+                conn.execute("INSERT INTO threads VALUES(?1,NULL,'openai')", [id])
+                    .unwrap();
+            }
+        }
+        let paths = ids.map(|id| {
+            let path = home.join(format!("sessions/{id}.jsonl"));
+            let mut header = serde_json::json!({
+                "type":"session_meta", "payload":{"id":id, "model_provider":"openai"}
+            });
+            match id {
+                "child" => {
+                    header["payload"]["source"] = serde_json::json!({"parent_thread_id":"deleted"})
+                }
+                "payload-parent" => header["payload"]["parent_thread_id"] = "deleted".into(),
+                "root-parent" => header["parent_thread_id"] = "web".into(),
+                _ => {}
+            }
+            fs::write(&path, format!("{header}\n")).unwrap();
+            path
+        });
+        for databases in [
+            [state.clone(), legacy.clone()],
+            [legacy.clone(), state.clone()],
+        ] {
+            let scope = session_scope_with_policy(&databases, &paths, true).unwrap();
+            assert_eq!(scope.eligible_ids(), ["active"]);
+        }
+        let result = repair_after_connection_switch_preserving_history_with_guard_at(
+            home,
+            "custom",
+            Some(&home.join("manifest.json")),
+            || Ok(true),
+        )
+        .unwrap();
+        assert_eq!(result.files_modified, 1);
+        assert_eq!(result.rows_updated, 2);
+        for (id, path) in ids.into_iter().zip(paths) {
+            let expected = if id == "active" { "custom" } else { "openai" };
+            assert!(fs::read_to_string(path).unwrap().contains(expected));
+            for db in [&state, &legacy] {
+                let provider: String = Connection::open(db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT model_provider FROM threads WHERE id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(provider, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_scope_checks_all_parent_aliases_without_changing_browsing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thread.jsonl");
+        let files = std::slice::from_ref(&path);
+        for parent in [
+            serde_json::json!("outside"),
+            serde_json::json!(""),
+            serde_json::json!(42),
+        ] {
+            let record = serde_json::json!({
+                "type":"session_meta", "parent_thread_id":parent,
+                "payload":{"id":"child","parent_thread_id":"local","source":{"parent_thread_id":"local"}}
+            });
+            fs::write(&path, record.to_string()).unwrap();
+            assert!(session_scope_with_policy(&[], files, true).is_err());
+            assert!(session_scope(&[], files).is_ok());
+        }
+        fs::write(&path, r#"{"type":"session_meta","parent_thread_id":"other","payload":{"id":"child","parent_thread_id":"other"}}"#).unwrap();
+        assert!(session_scope(&[], files).unwrap().contains("child"));
+        assert!(
+            !session_scope_with_policy(&[], files, true)
+                .unwrap()
+                .contains("child")
+        );
+    }
+
+    #[test]
+    fn a_new_session_catalog_invalidates_the_preflight_before_or_after_writing() {
+        for catalog in ["state_5.sqlite", "sqlite/legacy.db", "sqlite/aux.db"] {
+            for late in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let path = home.join("sessions/thread.jsonl");
+                fs::create_dir(home.join("sessions")).unwrap();
+                let original =
+                    r#"{"type":"session_meta","payload":{"id":"old","model_provider":"openai"}}"#;
+                fs::write(&path, original).unwrap();
+                let db = home.join(catalog);
+                if catalog == "sqlite/aux.db" {
+                    fs::create_dir(home.join("sqlite")).unwrap();
+                    Connection::open(&db)
+                        .unwrap()
+                        .execute_batch("CREATE TABLE aux(id)")
+                        .unwrap();
+                }
+                let mut wrote = false;
+                let mut hook = |stage| {
+                    wrote |= matches!(stage, RepairTestStage::AfterRolloutWrite(_));
+                    if matches!(
+                        (late, stage),
+                        (false, RepairTestStage::BeforeBackupManifest(_))
+                            | (true, RepairTestStage::AfterRolloutWrite(_))
+                    ) {
+                        fs::create_dir_all(db.parent().unwrap())?;
+                        repair_catalog(&db, "('old','host','local',1)");
+                    }
+                    Ok(())
+                };
+                let error = repair_after_connection_switch_preserving_history_with_test_hooks(
+                    home,
+                    "custom",
+                    None,
+                    None,
+                    || Ok(true),
+                    &mut hook,
+                    None,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("数据库列表"), "{error}");
+                assert_eq!(wrote, late);
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+                assert!(db.is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn wal_scope_changes_before_backup_never_authorize_stale_repairs() {
+        for change in [
+            "missing_candidate=1",
+            "source_kind='chatgpt'",
+            "thread_id='new'",
+        ] {
+            for route_matches in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path();
+                let state = home.join("state_5.sqlite");
+                repair_catalog(&state, "('old','host','local',0)");
+                let writer = Connection::open(&state).unwrap();
+                writer
+                    .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                    .unwrap();
+                let provider = if route_matches { "custom" } else { "openai" };
+                if route_matches {
+                    writer
+                        .execute(
+                            "UPDATE local_thread_catalog SET model_provider='custom'",
+                            [],
+                        )
+                        .unwrap();
+                }
+                let db_before = fs::read(&state).unwrap();
+                let path = home.join("sessions/thread.jsonl");
+                fs::create_dir(home.join("sessions")).unwrap();
+                let original =
+                    r#"{"type":"session_meta","payload":{"id":"old","model_provider":"openai"}}"#;
+                fs::write(&path, original).unwrap();
+                let mut changed = false;
+                let manifest = home.join("manifest.json");
+                let error = repair_after_connection_switch_preserving_history_with_guard_at(
+                    home,
+                    "custom",
+                    Some(&manifest),
+                    || {
+                        if !changed {
+                            writer
+                                .execute(&format!("UPDATE local_thread_catalog SET {change}"), [])
+                                .unwrap();
+                            changed = true;
+                        }
+                        Ok(true)
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    changed && error.to_string().contains("其他连接"),
+                    "{change}: {error}"
+                );
+                assert_eq!(fs::read(&state).unwrap(), db_before);
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+                assert_eq!(
+                    writer
+                        .query_row(
+                            "SELECT model_provider FROM local_thread_catalog",
+                            [],
+                            |row| row.get::<_, String>(0)
+                        )
+                        .unwrap(),
+                    provider
+                );
+                assert!(!manifest.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_scope_rejects_web_archive_conflicts_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.db");
+        let web = dir.path().join("web.db");
+        for (path, source, archived) in [(&archive, None, 1), (&web, Some("chatgpt"), 0)] {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch("CREATE TABLE threads(id TEXT,source TEXT,archived INTEGER)")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO threads VALUES('same',?1,?2)",
+                rusqlite::params![source, archived],
+            )
+            .unwrap();
+        }
+        let file = dir.path().join("thread.jsonl");
+        fs::write(&file, r#"{"type":"session_meta","payload":{"id":"same"}}"#).unwrap();
+        for dbs in [[archive.clone(), web.clone()], [web, archive]] {
+            assert!(session_scope_with_policy(&dbs, &[], true).is_err());
+            assert!(session_scope_with_policy(&dbs, std::slice::from_ref(&file), true).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_scope_preserves_web_exclusion_and_rejects_disagreeing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let file = dir.path().join("thread.jsonl");
+        Connection::open(&db).unwrap().execute_batch(
+            r#"CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT);
+               INSERT INTO threads VALUES('web','chatgpt'),('child','{"parent_thread_id":"web"}');"#,
+        ).unwrap();
+        fs::write(&file, r#"{"type":"session_meta","payload":{"id":"web"}}"#).unwrap();
+        let dbs = [db];
+        let paths = [file];
+        assert!(
+            !session_scope_with_policy(&dbs, &paths, true)
+                .unwrap()
+                .contains("web")
+        );
+        fs::write(&paths[0], r#"{"type":"session_meta","payload":{"id":"child","source":{"parent_thread_id":"other"}}}"#).unwrap();
+        assert!(session_scope_with_policy(&dbs, &paths, true).is_err());
     }
 
     #[test]
@@ -5142,6 +6795,110 @@ mod tests {
     }
 
     #[test]
+    fn legacy_rewrite_rejects_new_projection_evidence_before_or_after_writing() {
+        for initially_absent in [false, true] {
+            for late in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let (home, rollout, state, history, logical) = paginated_recovery_fixture(&temp);
+                fs::rename(state, temp.path().join("unused-state.sqlite")).unwrap();
+                let original = fs::read_to_string(&rollout)
+                    .unwrap()
+                    .replace("paginated", "legacy");
+                fs::write(&rollout, &original).unwrap();
+                let seed = temp.path().join("empty-projection.sqlite");
+                let mut writer = if initially_absent {
+                    fs::rename(&history, &seed).unwrap();
+                    None
+                } else {
+                    let connection = Connection::open(&history).unwrap();
+                    connection
+                        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                        .unwrap();
+                    Some(connection)
+                };
+                let before = fs::read(&history).ok();
+                let mut wrote_rollout = false;
+                let mut hook = |stage| {
+                    wrote_rollout |= matches!(stage, RepairTestStage::AfterRolloutWrite(_));
+                    if matches!(
+                        (late, stage),
+                        (false, RepairTestStage::BeforeBackupManifest(_))
+                            | (true, RepairTestStage::AfterRolloutWrite(_))
+                    ) {
+                        if initially_absent {
+                            fs::rename(&seed, &history)?;
+                            writer = Some(Connection::open(&history)?);
+                        }
+                        writer.as_ref().unwrap().execute(
+                            "INSERT INTO thread_history_projection_state VALUES(?1,19,2)",
+                            [&logical],
+                        )?;
+                    }
+                    Ok(())
+                };
+                let error = repair_after_connection_switch_preserving_history_with_test_hooks(
+                    &home,
+                    "custom",
+                    None,
+                    None,
+                    || Ok(true),
+                    &mut hook,
+                    None,
+                )
+                .unwrap_err();
+                let reason = if initially_absent {
+                    "历史投影库"
+                } else {
+                    "其他连接"
+                };
+                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(wrote_rollout, late);
+                assert_eq!(fs::read_to_string(&rollout).unwrap(), original);
+                if let Some(before) = before {
+                    assert_eq!(fs::read(&history).unwrap(), before);
+                }
+                assert!(history_connection_has_projection_evidence(&writer.unwrap()).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn projection_wal_change_cannot_become_the_migration_backup_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, rollout, state, history, logical) = paginated_recovery_fixture(&temp);
+        let writer = Connection::open(&history).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        let before = [&rollout, &state, &history].map(|path| fs::read(path).unwrap());
+        let mut hook = |stage| {
+            if stage == RepairTestStage::AfterBackup(rollout.clone()) {
+                writer.execute(
+                    "INSERT INTO thread_history_projection_state VALUES(?1,19,2)",
+                    [&logical],
+                )?;
+            }
+            Ok(())
+        };
+        let error = repair_after_connection_switch_preserving_history_with_test_hooks(
+            &home,
+            "custom",
+            None,
+            None,
+            || Ok(true),
+            &mut hook,
+            Some(finish_synthetic_migration),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("其他连接"), "{error}");
+        assert_eq!(
+            [&rollout, &state, &history].map(|path| fs::read(path).unwrap()),
+            before
+        );
+        assert!(history_connection_has_projection_evidence(&writer).unwrap());
+    }
+
+    #[test]
     fn activation_repair_ignores_auxiliary_sqlite_databases_without_session_tables() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("codex");
@@ -5312,6 +7069,176 @@ mod tests {
             assert_eq!(integrity, "ok");
         }
         assert!(!manifest_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_checks_a_late_name_after_an_empty_scan() {
+        let quiet = Path::new("quiet/rollout-0.jsonl");
+        let target = Path::new("sessions/rollout-9.jsonl");
+        let delayed =
+            target.with_file_name(".ROLLOUT-9.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        let (mut quiet_scans, mut scans) = (0, 0);
+        let pending = poll_windows_repair_cleanup([quiet, target], |dir, files| {
+            if Some(dir) == quiet.parent() {
+                quiet_scans += 1;
+                return Ok(None);
+            }
+            assert!(files.contains("rollout-9.jsonl"));
+            scans += 1;
+            Ok((scans == 2).then(|| delayed.clone()))
+        })
+        .unwrap();
+        assert_eq!(pending, None);
+        assert_eq!(quiet_scans, 2);
+        assert_eq!(scans, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_only_reports_single_temps_from_this_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("rollout-1.jsonl");
+        let stage = target.with_file_name(".rollout-1.jsonl.0123456789abcdef0123456789abcdef.tmp");
+        let protected =
+            target.with_file_name(".rollout-1.jsonl.0123456789abcdef0123456789abcdee.tmp");
+        fs::write(&protected, b"retained backup").unwrap();
+        let check =
+            || wait_for_windows_repair_cleanup([target.as_path(), stage.as_path()]).unwrap();
+        assert_eq!(check(), None);
+        fs::write(&stage, b"unconfirmed").unwrap();
+        assert_eq!(check(), Some(stage.clone()));
+        assert_eq!(fs::read(&stage).unwrap(), b"unconfirmed");
+        assert_eq!(fs::read(&protected).unwrap(), b"retained backup");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_waits_for_transient_names_but_never_deletes_unknown_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let targets = ["state_5.sqlite", "rollout-a.jsonl"].map(|name| home.join(name));
+        let check =
+            || wait_for_windows_repair_cleanup(targets.iter().map(PathBuf::as_path)).unwrap();
+        let unrelated = home.join("UNRELATED.SQLITE-JOURNAL.tmp");
+        let permanent = home.join("STATE_5.SQLITE-JOURNAL.tmp");
+        let delayed = home.join(".ROLLOUT-A.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        assert!(check().is_none());
+        fs::write(&delayed, b"fixture").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            fs::remove_file(delayed).unwrap();
+        });
+        assert!(check().is_none());
+        release.join().unwrap();
+        let later = permanent.clone();
+        let publish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            fs::write(later, b"keep").unwrap();
+        });
+        assert_eq!(check(), Some(permanent.clone()));
+        publish.join().unwrap();
+        assert_eq!(fs::read(permanent).unwrap(), b"keep");
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn retained_paths_from_publication_and_rollback_are_reported_together() {
+        let mut retained = Vec::new();
+        for name in ["before.tmp", "rollback.tmp"] {
+            let written = ConditionalWrite::Written {
+                retained: Some(PathBuf::from(name)),
+                publication: crate::storage::FilePublication::Synced,
+            };
+            assert!(confirm_rollout_publication(
+                &written,
+                Path::new("rollout.jsonl"),
+                "digest",
+                &mut retained
+            ));
+        }
+        let notice = retained_rollout_notice(&retained);
+        assert!(notice.contains("before.tmp") && notice.contains("rollback.tmp"));
+        assert!(retained_rollout_notice(&[]).is_empty());
+    }
+
+    #[test]
+    fn batch_manifest_is_complete_before_writes_and_failure_is_safe() {
+        for fail in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("codex");
+            let sessions = home.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let mut originals = BTreeMap::new();
+            for i in 0..16 {
+                let path = sessions.join(format!("rollout-{i}.jsonl"));
+                let text = serde_json::json!({"type":"session_meta","payload":{
+                    "id":format!("id-{i}"), "model_provider":"openai"
+                }})
+                .to_string();
+                fs::write(&path, &text).unwrap();
+                originals.insert(path, text);
+            }
+            let mut manifest = None;
+            let mut written = 0;
+            let mut hook = |stage| {
+                match stage {
+                    RepairTestStage::BeforeBackupManifest(dir) => {
+                        let path = dir.join("backup-manifest.json");
+                        assert!(manifest.is_none() && !path.exists());
+                        assert_eq!(fs::read_dir(&dir)?.count(), originals.len());
+                        if fail {
+                            fs::create_dir(&path)?;
+                        }
+                        manifest = Some(path);
+                    }
+                    RepairTestStage::AfterRolloutWrite(_) => {
+                        if written == 0 {
+                            let records: Vec<Value> =
+                                serde_json::from_slice(&fs::read(manifest.as_ref().unwrap())?)?;
+                            assert_eq!(records.len(), originals.len());
+                            for (record, (path, text)) in records.iter().zip(&originals) {
+                                assert_eq!(record["original_path"], serde_json::json!(path));
+                                assert_eq!(
+                                    fs::read_to_string(record["backup_path"].as_str().unwrap())?,
+                                    *text
+                                );
+                                assert_eq!(
+                                    record["snapshot_sha256"],
+                                    file_sha256_bytes(text.as_bytes())
+                                );
+                            }
+                        }
+                        written += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+            let result = repair_after_connection_switch_preserving_history_with_test_hooks(
+                &home,
+                "custom",
+                Some(&temp.path().join("manifest.json")),
+                None,
+                || Ok(true),
+                &mut hook,
+                None,
+            );
+            assert!(!manifest.unwrap().parent().unwrap().exists());
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("回滚清单"));
+                assert_eq!(written, 0);
+                for (path, text) in &originals {
+                    assert_eq!(fs::read_to_string(path).unwrap(), *text);
+                }
+            } else {
+                let (report, _) = result.unwrap();
+                assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+                assert_eq!(written, originals.len());
+            }
+            assert_no_repair_residue(&home);
+        }
     }
 
     #[test]
@@ -5663,7 +7590,7 @@ mod tests {
             None,
             || Ok(true),
             &mut hook,
-            None,
+            Some(finish_synthetic_migration),
         )
         .unwrap_err();
 
@@ -5683,17 +7610,79 @@ mod tests {
         assert_no_repair_residue(&home);
     }
 
+    fn migration_app_fixture(temp: &tempfile::TempDir) -> PathBuf {
+        // 跨平台构建 Codex 应用/CLI 夹具：Windows 用 .exe + resources CLI，
+        // macOS 用 .app bundle，其余 Unix 直接用可执行文件；Unix 需显式设置
+        // 可执行位，否则权限校验会拒绝普通文件。
+        #[cfg(windows)]
+        {
+            let app = temp.path().join("Custom/Codex.exe");
+            let cli = temp.path().join("Custom/resources/codex.exe");
+            fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            fs::write(&app, b"desktop").unwrap();
+            fs::write(&cli, b"cli").unwrap();
+            app
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bundle = temp.path().join("Custom.app");
+            let cli = bundle.join("Contents/Resources/codex");
+            fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            fs::write(&cli, b"cli").unwrap();
+            make_executable(&cli);
+            bundle
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let app = temp.path().join("Custom/codex");
+            fs::create_dir_all(app.parent().unwrap()).unwrap();
+            fs::write(&app, b"cli").unwrap();
+            make_executable(&app);
+            app
+        }
+    }
+
+    #[test]
+    fn missing_cli_is_rejected_before_backup_or_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, rollout, state, history, _) = paginated_recovery_fixture(&temp);
+        let before = fs::read(&rollout).unwrap();
+        let error = repair_after_connection_switch_preserving_history_with_test_hooks(
+            &home,
+            "custom",
+            Some(&temp.path().join("manifest.json")),
+            None,
+            || Ok(true),
+            &mut |_| panic!("preflight must fail before backup"),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("无法启动 Codex 历史迁移器"));
+        assert_eq!(fs::read(&rollout).unwrap(), before);
+        assert_sqlite_integrity(&state);
+        assert_sqlite_integrity(&history);
+        assert_no_repair_residue(&home);
+    }
+
     #[test]
     fn migration_cli_start_failure_rolls_back_all_mutations() {
         let temp = tempfile::tempdir().unwrap();
         let (home, rollout, state, history, logical) = paginated_recovery_fixture(&temp);
         let rollout_before = fs::read(&rollout).unwrap();
-        let mut hook = |_| Ok(());
+        let app = migration_app_fixture(&temp);
+        let cli = platform::codex_cli_command_for_app(app.to_str()).unwrap();
+        let mut hook = |stage| {
+            if stage == RepairTestStage::AfterHistoryModeCommitted {
+                fs::rename(cli.get_program(), temp.path().join("uninstalled"))?;
+            }
+            Ok(())
+        };
         let error = repair_after_connection_switch_preserving_history_with_test_hooks(
             &home,
             "custom",
             Some(&temp.path().join("manifest.json")),
-            Some(&temp.path().join("missing/Codex.exe").to_string_lossy()),
+            app.to_str(),
             || Ok(true),
             &mut hook,
             None,
@@ -5701,6 +7690,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("无法启动 Codex 历史迁移器"));
+        assert!(error.to_string().contains("已回滚全部修改"));
         assert_eq!(fs::read(&rollout).unwrap(), rollout_before);
         let route: (String, String) = Connection::open(&state)
             .unwrap()
@@ -5747,6 +7737,53 @@ mod tests {
         assert_sqlite_integrity(&state);
         assert_sqlite_integrity(&history);
         assert_no_repair_residue(&home);
+    }
+
+    #[test]
+    fn paginated_migration_checks_staged_routes_without_replacing_matching_state() {
+        for change in [
+            "source='staging-only'",
+            "model_provider='openai'",
+            "model='stale'",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (home, rollout, state, history, _) = paginated_recovery_fixture(&temp);
+            Connection::open(&state).unwrap().execute_batch(
+                "ALTER TABLE threads ADD COLUMN model TEXT; UPDATE threads SET model_provider='custom';",
+            ).unwrap();
+            let before = fs::read(&state).unwrap();
+            let old_rollout = fs::read(&rollout).unwrap();
+            let old_history = fs::read(&history).unwrap();
+            let mut hook = |stage| {
+                if let RepairTestStage::AfterMigration(staged_home) = stage {
+                    Connection::open(staged_home.join("state_5.sqlite"))?
+                        .execute(&format!("UPDATE threads SET {change}"), [])?;
+                }
+                Ok(())
+            };
+            let result = repair_after_connection_switch_preserving_history_with_test_hooks(
+                &home,
+                "custom",
+                Some(&temp.path().join("manifest.json")),
+                None,
+                || Ok(true),
+                &mut hook,
+                Some(finish_synthetic_migration),
+            );
+            assert_eq!(fs::read(&state).unwrap(), before, "{change}");
+            if change.starts_with("source=") {
+                let (result, paths) = result.unwrap();
+                assert_eq!(result.databases_updated, 0);
+                assert!(!paths.contains(&state));
+                assert!(paths.contains(&history));
+                assert_ne!(fs::read(&history).unwrap(), old_history);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("未完全写入目标路由"), "{error}");
+                assert_eq!(fs::read(&rollout).unwrap(), old_rollout);
+                assert_eq!(fs::read(&history).unwrap(), old_history);
+            }
+        }
     }
 
     #[test]
@@ -6371,6 +8408,7 @@ mod tests {
                 &scope,
                 std::slice::from_ref(&rollout),
                 &HashSet::new(),
+                &mut BTreeMap::new(),
             )
             .unwrap()
             .is_empty()
@@ -6869,7 +8907,10 @@ mod tests {
             .unwrap();
         drop(connection);
         backup
-            .restore_selected(&HashMap::from([(database.clone(), RepairWrite::Database)]))
+            .restore_selected(
+                &HashMap::from([(database.clone(), RepairWrite::Database)]),
+                &mut Vec::new(),
+            )
             .unwrap();
         backup.databases.clear();
         let restored = Connection::open_with_flags(
@@ -6903,6 +8944,7 @@ mod tests {
         backup
             .add_rollout(&bad, &file_sha256_bytes(b"bad-before"))
             .unwrap();
+        backup.write_manifest().unwrap();
         fs::write(&good, b"good-after").unwrap();
         fs::write(&bad, b"bad-after").unwrap();
         fs::remove_file(&backup.entries[1].backup).unwrap();
@@ -6911,16 +8953,19 @@ mod tests {
                 .unwrap();
         assert_eq!(manifest.as_array().unwrap().len(), 2);
         let error = backup
-            .restore_selected(&HashMap::from([
-                (
-                    good.clone(),
-                    RepairWrite::Rollout(file_sha256_bytes(b"good-after")),
-                ),
-                (
-                    bad.clone(),
-                    RepairWrite::Rollout(file_sha256_bytes(b"bad-after")),
-                ),
-            ]))
+            .restore_selected(
+                &HashMap::from([
+                    (
+                        good.clone(),
+                        RepairWrite::Rollout(file_sha256_bytes(b"good-after")),
+                    ),
+                    (
+                        bad.clone(),
+                        RepairWrite::Rollout(file_sha256_bytes(b"bad-after")),
+                    ),
+                ]),
+                &mut Vec::new(),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("bad.jsonl"));
         assert_eq!(fs::read(&good).unwrap(), b"good-before");
@@ -6938,14 +8983,18 @@ mod tests {
         backup
             .add_rollout(&target, &file_sha256_bytes(b"before"))
             .unwrap();
+        backup.write_manifest().unwrap();
         fs::write(&target, b"external-after").unwrap();
         fs::write(&backup.entries[0].backup, b"corrupt").unwrap();
 
         let error = backup
-            .restore_selected(&HashMap::from([(
-                target.clone(),
-                RepairWrite::Rollout(file_sha256_bytes(b"external-after")),
-            )]))
+            .restore_selected(
+                &HashMap::from([(
+                    target.clone(),
+                    RepairWrite::Rollout(file_sha256_bytes(b"external-after")),
+                )]),
+                &mut Vec::new(),
+            )
             .unwrap_err();
 
         assert!(error.to_string().contains("哈希核验失败"));
@@ -6980,7 +9029,10 @@ mod tests {
         fs::write(&backup.entries[0].backup, b"corrupt").unwrap();
 
         let error = backup
-            .restore_selected(&HashMap::from([(target.clone(), RepairWrite::Database)]))
+            .restore_selected(
+                &HashMap::from([(target.clone(), RepairWrite::Database)]),
+                &mut Vec::new(),
+            )
             .unwrap_err();
 
         assert!(error.to_string().contains("SQLite 备份快照哈希核验失败"));
@@ -7017,7 +9069,7 @@ mod tests {
 
         assert!(error.to_string().contains("rename 后目录 fsync"));
         assert!(written.contains_key(&target));
-        backup.restore_selected(&written).unwrap();
+        backup.restore_selected(&written, &mut Vec::new()).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"before");
         backup.cleanup().unwrap();
     }
@@ -7034,10 +9086,7 @@ mod tests {
             )
             .unwrap();
         let scope = session_scope(std::slice::from_ref(&database_path), &[]).unwrap();
-        assert_eq!(
-            preflight_database(&database_path, "custom", &scope).unwrap(),
-            2
-        );
+        assert_eq!(preflight_database(&database, "custom", &scope).unwrap(), 2);
         database
             .execute(
                 "UPDATE threads SET model_provider='custom' WHERE id='one'",
@@ -7103,38 +9152,7 @@ mod tests {
                 .join(format!("rollout-2026-09-05T12-01-00-{logical}.jsonl")),
             false,
         );
-        // 跨平台构建 Codex 应用/CLI 夹具：Windows 用 .exe + resources CLI，
-        // macOS 用 .app bundle，其余 Unix 直接用可执行文件；Unix 需显式设置
-        // 可执行位，否则权限校验会拒绝普通文件。
-        let configured_app = {
-            #[cfg(windows)]
-            {
-                let app = temp.path().join("Custom/Codex.exe");
-                let cli = temp.path().join("Custom/resources/codex.exe");
-                fs::create_dir_all(cli.parent().unwrap()).unwrap();
-                fs::write(&app, b"desktop").unwrap();
-                fs::write(&cli, b"cli").unwrap();
-                app
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let bundle = temp.path().join("Custom.app");
-                let cli = bundle.join("Contents/Resources/codex");
-                fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
-                fs::create_dir_all(cli.parent().unwrap()).unwrap();
-                fs::write(&cli, b"cli").unwrap();
-                make_executable(&cli);
-                bundle
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let app = temp.path().join("Custom/codex");
-                fs::create_dir_all(app.parent().unwrap()).unwrap();
-                fs::write(&app, b"cli").unwrap();
-                make_executable(&app);
-                app
-            }
-        };
+        let configured_app = migration_app_fixture(&temp);
         let command = codex_history_migration_command(
             temp.path(),
             Some(configured_app.to_string_lossy().as_ref()),
@@ -7281,8 +9299,14 @@ mod tests {
 
         let rollouts = rollout_files(&home);
         let scope = session_scope(std::slice::from_ref(&state_path), &rollouts).unwrap();
-        let plans = preflight_paginated_history_recovery(&home, &scope, &rollouts, &HashSet::new())
-            .unwrap();
+        let plans = preflight_paginated_history_recovery(
+            &home,
+            &scope,
+            &rollouts,
+            &HashSet::new(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
 
         assert!(
             plans.is_empty(),
@@ -7302,6 +9326,7 @@ mod tests {
             &scope,
             &rollouts,
             &HashSet::from([path_a.clone()]),
+            &mut BTreeMap::new(),
         )
         .unwrap_err();
         let error = error.to_string();

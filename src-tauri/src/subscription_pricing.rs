@@ -24,6 +24,15 @@ impl Catalog {
     pub(crate) fn same_rates(&self, other: &Self) -> bool {
         self.models == other.models
     }
+
+    pub(crate) fn covers(&self, model: &str, tier: &str) -> bool {
+        self.models.get(model).is_some_and(|rate| match tier {
+            "standard" => true,
+            "fast" => rate.fast.is_some(),
+            "ultrafast" => rate.ultrafast.is_some(),
+            _ => false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +69,7 @@ pub(crate) struct Quote {
 }
 
 // https://learn.chatgpt.com/docs/pricing#speed-multipliers and #token-rates.
-static BASELINE: LazyLock<Catalog> = LazyLock::new(|| {
+pub(crate) static BASELINE: LazyLock<Catalog> = LazyLock::new(|| {
     const C: u64 = 1_000_000;
     let fast = Some(Speed::new(20, 20));
     let fast_25 = Some(Speed::new(25, 20));
@@ -106,14 +115,24 @@ static BASELINE: LazyLock<Catalog> = LazyLock::new(|| {
     }
 });
 
-pub(crate) fn quote(
+// Returns the exact price-card model and whether Business terms apply.
+pub(crate) fn eligible_model(
     model: &str,
     tier: &str,
     plan: Option<&str>,
-    at_ms: i64,
-    usage: &TokenUsage,
-    catalogs: &[Catalog],
-) -> Option<Quote> {
+) -> Option<(String, bool)> {
+    let mut id = model.trim().to_ascii_lowercase();
+    if id.starts_with("openai/") {
+        id.drain(.."openai/".len());
+    }
+    // Only strip an exact date snapshot; never match arbitrary model suffixes.
+    let base_len = id.len().saturating_sub(11);
+    if id.get(base_len..).is_some_and(|suffix| {
+        suffix.starts_with('-')
+            && chrono::NaiveDate::parse_from_str(&suffix[1..], "%Y-%m-%d").is_ok()
+    }) {
+        id.truncate(base_len);
+    }
     // Enterprise and Edu billing can depend on a workspace agreement. A plan
     // name alone does not establish that public credit rates apply.
     // See openai/codex, codex-rs/protocol/src/account.rs for wire names.
@@ -128,21 +147,33 @@ pub(crate) fn quote(
         | "pro_lite" | "promax" | "pro_max" => false,
         _ => return None,
     };
+    match tier {
+        "standard" | "fast" => Some((id, business)),
+        "ultrafast"
+            if matches!(plan.as_str(), "promax" | "pro_max" | "pro_500")
+                || (matches!(plan.as_str(), "pro" | "pro_20x" | "pro_200")
+                    && id == "gpt-6.2-sol") =>
+        {
+            Some((id, business))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn quote(
+    model: &str,
+    tier: &str,
+    plan: Option<&str>,
+    at_ms: i64,
+    usage: &TokenUsage,
+    catalogs: &[Catalog],
+) -> Option<Quote> {
+    let (id, business) = eligible_model(model, tier, plan)?;
     let catalog = std::iter::once(&*BASELINE)
         .chain(catalogs)
         .filter(|c| c.fetched_at_ms <= at_ms)
         .max_by_key(|c| c.fetched_at_ms)?;
-    let id = model.trim().to_ascii_lowercase();
-    let id = id.strip_prefix("openai/").unwrap_or(&id);
-    // Only strip an exact date snapshot; never match arbitrary model suffixes.
-    let id = id
-        .split_at_checked(id.len().saturating_sub(11))
-        .filter(|(_, suffix)| {
-            suffix.starts_with('-')
-                && chrono::NaiveDate::parse_from_str(&suffix[1..], "%Y-%m-%d").is_ok()
-        })
-        .map_or(id, |(base, _)| base);
-    let rate = catalog.models.get(id)?;
+    let rate = catalog.models.get(&id)?;
     let speed = match tier {
         "standard" => Speed::new(10, 10),
         "fast" if business && at_ms < BUSINESS_END_MS => {
@@ -150,13 +181,7 @@ pub(crate) fn quote(
             Speed::new(10, 10)
         }
         "fast" => rate.fast?,
-        "ultrafast"
-            if matches!(plan.as_str(), "promax" | "pro_max" | "pro_500")
-                || (matches!(plan.as_str(), "pro" | "pro_20x" | "pro_200")
-                    && id == "gpt-6.2-sol") =>
-        {
-            rate.ultrafast?
-        }
+        "ultrafast" => rate.ultrafast?,
         _ => return None,
     };
     let credits = if at_ms < ULTRA_END_MS {
@@ -238,48 +263,70 @@ fn price(text: &str) -> Result<u64, String> {
     decimal(&digits.replace(',', ""))
 }
 
+// The published token table is embedded HTML. Read its small, flat schema
+// strictly: ignoring an unrecognised row could silently drop a model.
+fn take_element<'a>(source: &mut &'a str, tag: &str) -> Result<&'a str, String> {
+    let invalid = "订阅积分表结构不完整或有变化。";
+    let (opening, rest) = source
+        .trim_start()
+        .strip_prefix('<')
+        .and_then(|s| s.split_once('>'))
+        .ok_or(invalid)?;
+    if opening.split_ascii_whitespace().next() != Some(tag) {
+        return Err(invalid.into());
+    }
+    let (content, remaining) = rest.split_once(&format!("</{tag}>")).ok_or(invalid)?;
+    *source = remaining;
+    Ok(content.trim())
+}
+
+fn price_row<'a>(rows: &mut &'a str, tag: &str) -> Result<[&'a str; 4], String> {
+    let mut row = take_element(rows, "tr")?;
+    let mut cells = [""; 4];
+    for cell in &mut cells {
+        *cell = take_element(&mut row, tag)?;
+        if cell.is_empty() || cell.contains(['<', '>']) {
+            return Err("订阅积分表存在空白或无法识别的单元格。".into());
+        }
+    }
+    if !row.trim().is_empty() {
+        return Err("订阅积分表存在额外的列。".into());
+    }
+    Ok(cells)
+}
+
 fn parse_prices(section: &str) -> Result<BTreeMap<String, Rate>, String> {
-    // The published Markdown embeds the credit table as HTML. Check the
-    // headings and column order so an API/USD or reordered table fails closed.
-    let (header, body) = section.split_once("<tbody>").ok_or("缺少订阅积分表。")?;
-    let headings = header
-        .split("<th ")
-        .skip(1)
-        .filter_map(|s| {
-            s.split_once('>')?
-                .1
-                .split_once("</th>")
-                .map(|(cell, _)| cell.trim())
-        })
-        .collect::<Vec<_>>();
-    if headings
+    let html = section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let mut start = &html[html.find("<table").ok_or("缺少订阅积分表。")?..];
+    let mut table = take_element(&mut start, "table")?;
+    let mut header = take_element(&mut table, "thead")?;
+    if price_row(&mut header, "th")?
         != [
-            "Credits per 1M tokens",
-            "Input Tokens",
-            "Cached input tokens",
-            "Output Tokens",
+            "credits per 1m tokens",
+            "input tokens",
+            "cached input tokens",
+            "output tokens",
         ]
+        || !header.trim().is_empty()
     {
         return Err("订阅积分表列名或顺序有变化。".into());
     }
-    let body = body.split_once("</tbody>").ok_or("订阅积分表不完整。")?.0;
+    let mut body = take_element(&mut table, "tbody")?;
+    if table.trim_start().starts_with("<tfoot") {
+        take_element(&mut table, "tfoot")?;
+    }
+    if !table.trim().is_empty() || start.contains("<table") {
+        return Err("订阅积分表存在多余的表格或数据。".into());
+    }
     let mut models = BTreeMap::new();
-    for row in body.split("<tr>").skip(1) {
-        let cells = row
-            .split("<td")
-            .skip(1)
-            .filter_map(|s| {
-                s.split_once('>')?
-                    .1
-                    .split_once("</td>")
-                    .map(|(cell, _)| cell.trim())
-            })
-            .collect::<Vec<_>>();
-        let [name, input, cached, output] = cells.as_slice() else {
-            return Err("订阅积分行缺少价格。".into());
-        };
+    while !body.trim().is_empty() {
+        let [name, input, cached, output] = price_row(&mut body, "td")?;
         // Separate modalities and footnoted promotional models need their own rules.
-        if name.contains(['(', '*', '<']) {
+        if name.contains(['(', '*']) {
             continue;
         }
         let rate = Rate {
@@ -287,8 +334,8 @@ fn parse_prices(section: &str) -> Result<BTreeMap<String, Rate>, String> {
             fast: None,
             ultrafast: None,
         };
-        if name.is_empty() || models.insert(model_id(name), rate).is_some() {
-            return Err("订阅积分表存在空模型或重复模型。".into());
+        if models.insert(model_id(name), rate).is_some() {
+            return Err("订阅积分表存在重复模型。".into());
         }
     }
     Ok(models)
@@ -299,24 +346,41 @@ fn parse_speeds(
     models: &mut BTreeMap<String, Rate>,
     ultra: bool,
 ) -> Result<(), String> {
-    let mut rows = section
+    // GFM treats the adjacent footnote as a short row and silently drops
+    // excess cells. Isolate the published table and verify its width first.
+    let mut markdown = String::new();
+    for line in section
         .lines()
         .map(str::trim)
-        .filter(|s| s.starts_with('|'))
-        .map(|line| {
-            line.trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect::<Vec<_>>()
-        });
-    if rows.next().as_deref() != Some(&["Model", "Included usage", "Credits / PAYG"][..])
-        || !rows
-            .next()
-            .is_some_and(|r| r.len() == 3 && r.iter().all(|v| v.starts_with("---")))
+        .filter(|line| line.contains('|'))
     {
+        let inner = line.strip_prefix('|').unwrap_or(line);
+        let inner = inner.strip_suffix('|').unwrap_or(inner);
+        if inner.matches('|').count() != 2 {
+            return Err("订阅速度表列数有变化。".into());
+        }
+        markdown.push_str(line);
+        markdown.push('\n');
+    }
+    let tables = crate::official_pricing::markdown_tables(&markdown, |html, _| {
+        if html
+            .trim_matches(['<', '>', '/', ' '])
+            .eq_ignore_ascii_case("br")
+        {
+            Ok("\n")
+        } else {
+            Err("订阅速度表含有无法识别的标记。".into())
+        }
+    })?;
+    let [table] = tables.as_slice() else {
+        return Err("订阅速度表格式有变化。".into());
+    };
+    let Some((header, rows)) = table.split_first() else {
+        return Err("订阅速度表为空。".into());
+    };
+    if header.as_slice() != ["Model", "Included usage", "Credits / PAYG"] || rows.is_empty() {
         return Err("订阅速度表格式有变化。".into());
     }
-    let mut found = false;
     for row in rows {
         let [names, included, credits] = row.as_slice() else {
             return Err("订阅速度行缺少倍率。".into());
@@ -326,13 +390,12 @@ fn parse_speeds(
             if !ultra || !section.contains("March 1, 2027 (Pacific time)") {
                 return Err("订阅促销时段有变化。".into());
             }
-            speed.promotional_credits =
-                Some(multiplier(promo.trim().trim_end_matches(['\\', '*']))?);
+            speed.promotional_credits = Some(multiplier(promo.trim().trim_end_matches('*'))?);
             speed.credits = multiplier(regular)?;
         } else {
             speed.credits = multiplier(credits)?;
         }
-        for name in names.split("<br />") {
+        for name in names.split('\n') {
             let rate = models
                 .get_mut(&model_id(name))
                 .ok_or("订阅速度表缺少对应模型的积分价。")?;
@@ -344,28 +407,28 @@ fn parse_speeds(
             if slot.replace(speed).is_some() {
                 return Err("订阅速度表有重复模型。".into());
             }
-            found = true;
         }
-    }
-    if !found {
-        return Err("订阅速度表为空。".into());
     }
     Ok(())
 }
 
-pub(crate) fn parse_catalog(markdown: &str, fetched_at_ms: i64) -> Result<Catalog, String> {
-    let (_, pricing) = markdown
-        .split_once("## Speed multipliers")
-        .ok_or("缺少订阅速度表。")?;
-    let (speeds, tokens) = pricing
-        .split_once("## Token rates")
-        .ok_or("缺少订阅积分价格。")?;
-    let (fast, ultra) = speeds
-        .split_once("\nUltrafast")
-        .ok_or("缺少 Ultrafast 价目。")?;
-    if !fast.lines().any(|line| line.trim() == "Fast") {
-        return Err("缺少 Fast 价目。".into());
+fn section_after<'a>(document: &'a str, heading: &str) -> Result<(&'a str, &'a str), String> {
+    let mut offset = 0;
+    for line in document.split_inclusive('\n') {
+        if line.trim().eq_ignore_ascii_case(heading) {
+            return Ok((&document[..offset], &document[offset + line.len()..]));
+        }
+        offset += line.len();
     }
+    Err(format!("订阅价目缺少 {heading}。"))
+}
+
+pub(crate) fn parse_catalog(markdown: &str, fetched_at_ms: i64) -> Result<Catalog, String> {
+    let (_, pricing) = section_after(markdown, "## Speed multipliers")?;
+    let (speeds, tokens) = section_after(pricing, "## Token rates")?;
+    let (_, speeds) = section_after(speeds, "Fast")?;
+    let (fast, ultra) = section_after(speeds, "Ultrafast")?;
+    let tokens = tokens.split_once("\n## ").map_or(tokens, |(body, _)| body);
     let mut models = parse_prices(tokens)?;
     parse_speeds(fast, &mut models, false)?;
     parse_speeds(ultra, &mut models, true)?;
@@ -554,6 +617,73 @@ through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time).
         )
         .unwrap();
         assert_eq!(ultra.microcredits, 1_110_000);
+    }
+
+    #[test]
+    fn subscription_tables_tolerate_presentation_changes_without_changing_rates() {
+        let first = parse_catalog(CARD, BASELINE_MS).unwrap();
+        let reformatted = CARD
+            .replace("<th scope=\"col\">", "<th>")
+            .replace("Input Tokens", "Input\n  Tokens")
+            .replace("<tbody>", "<TBODY class=\"prices\">")
+            .replace("<tr>", "<tr\n data-row=\"1\">")
+            .replace(
+                "</table>",
+                "<tfoot><tr><td>note</td></tr></tfoot></table>\n## Other\n<table>",
+            )
+            .replace("| --- | --- | --- |", "| :--- | :---: | ---: |")
+            .replace("Included usage", "**Included usage**")
+            .replace("2.5x", "`2.5x`")
+            .replace("\nUltrafast", "\n  Ultrafast  ")
+            .replace('\n', "\r\n");
+        for separator in ["<br>", "<BR/>", "<br />"] {
+            assert_eq!(
+                first,
+                parse_catalog(&reformatted.replace("<br />", separator), BASELINE_MS).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_speed_links_cannot_join_numeric_fragments() {
+        let linked = CARD.replace(
+            "GPT-6.2 Sol<br />GPT-6.2 Astra",
+            "[GPT-6.2 Sol](#sol)<br />[GPT-6.2 Astra](#astra)",
+        );
+        assert_eq!(
+            parse_catalog(&linked, BASELINE_MS).unwrap(),
+            parse_catalog(CARD, BASELINE_MS).unwrap()
+        );
+        assert_eq!(
+            parse_catalog(&CARD.replace("2.5x", "[2.5x](#speed)"), BASELINE_MS).unwrap(),
+            parse_catalog(CARD, BASELINE_MS).unwrap()
+        );
+        for mixed in ["2[5](#note)x", "[2](#rate)5x", "2![5](note.png)x"] {
+            assert!(parse_catalog(&CARD.replace("2.5x", mixed), BASELINE_MS).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_tables_reject_missing_extra_or_reordered_data() {
+        for bad in [
+            CARD.replace("50 credits", "50 USD"),
+            CARD.replace("2.5x", "2.5"),
+            CARD.replace("2.5x | 2x |", "2.5x | 2x | 4x |"),
+            CARD.replace(
+                "Included usage | Credits / PAYG",
+                "Credits / PAYG | Included usage",
+            ),
+            CARD.replace("Input Tokens", "Output Tokens"),
+            CARD.replace("<td>250 credits</td>", ""),
+            CARD.replace("</tr>", "<td>99 credits</td></tr>"),
+            CARD.replace("<tr><td>GPT-6.2 Sol", "<invalid><td>GPT-6.2 Sol"),
+            CARD.replace("GPT-6.2 Sol</td>", "other</td>"),
+            CARD.replacen("GPT-6.2 Sol<br />", "GPT-6.2 Astra<br />", 1),
+            CARD.replace("GPT-6.2 Sol</td>", "<span>GPT-6.2 Sol</span></td>"),
+            CARD.replace("</table>", "<tbody></tbody></table>"),
+        ] {
+            assert!(parse_catalog(&bad, BASELINE_MS).is_err(), "{bad}");
+        }
     }
 
     #[test]
