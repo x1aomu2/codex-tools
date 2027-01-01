@@ -21,6 +21,10 @@ const MAX_HEADER_VALUE_CHARS: usize = 8_192;
 pub enum AppError {
     #[error("{0}")]
     InvalidConfig(String),
+    #[error("服务没有返回可用的模型列表。")]
+    EmptyModelList,
+    #[error("操作对象或当前连接已变化，请重新确认。")]
+    ConnectionChanged,
     #[error("Codex 配置在本次操作期间发生了变化，请重新检查后再试。")]
     StaleOperation,
     #[error("{0}")]
@@ -32,6 +36,10 @@ impl Serialize for AppError {
     where
         S: serde::Serializer,
     {
+        if matches!(self, Self::ConnectionChanged | Self::StaleOperation) {
+            return serde_json::json!({"code": "stale_operation", "message": self.to_string()})
+                .serialize(serializer);
+        }
         serializer.serialize_str(&self.to_string())
     }
 }
@@ -860,6 +868,23 @@ pub struct OfficialAccountView {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionIdentity {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub account_id: Option<String>,
+    pub base_url: Option<String>,
+    pub email: Option<String>,
+    pub remark: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct ConnectionConfirmation {
+    pub targets: Vec<ConnectionIdentity>,
+    pub active: Option<ConnectionIdentity>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderOverview {
@@ -914,6 +939,7 @@ pub struct OpenAiDeviceAuthorization {
 pub enum OpenAiDevicePoll {
     Pending,
     Expired,
+    Failed { message: String },
     Complete { account: Box<OfficialAccountView> },
 }
 
@@ -942,6 +968,7 @@ pub struct CodexPreferences {
 #[serde(rename_all = "camelCase")]
 pub struct CodexAppSetting {
     pub configured: Option<String>,
+    pub configured_valid: bool,
     pub detected: Option<String>,
 }
 
@@ -1371,6 +1398,7 @@ pub struct SessionRuntime {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSyncStatus {
+    pub pending_thread_ids: Vec<String>,
     pub connected: bool,
     pub message: String,
     pub threads: Vec<SessionRuntime>,
@@ -1403,6 +1431,7 @@ pub enum SessionAction {
 #[serde(rename_all = "camelCase")]
 pub struct SessionMutationResult {
     pub message: String,
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1433,8 +1462,19 @@ pub struct DatabaseScan {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionRepairPreview {
+    pub target_provider: String,
+    pub count: usize,
+    pub model_reset_count: usize,
+    pub scope_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepairScan {
+    pub previous_repair_notice: Option<String>,
     pub current_provider: String,
+    pub repair_count: usize,
     pub targets: Vec<RepairTarget>,
     pub rollout_files: usize,
     pub session_meta_count: usize,
@@ -1619,6 +1659,7 @@ pub struct ProviderModelsDevMeta {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUnlockStatus {
+    pub state: &'static str,
     /// 是否找到 Codex 桌面应用安装。
     pub app_found: bool,
     /// Codex 桌面应用当前是否在运行。
@@ -1638,6 +1679,8 @@ pub struct ModelUnlockStatus {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUnlockResult {
+    pub launch: &'static str,
+    pub state: &'static str,
     pub port: u16,
     pub injected: bool,
     pub model_count: usize,
@@ -1725,8 +1768,8 @@ pub struct SupportConnectionDiagnostics {
 pub struct SupportStorageDiagnostics {
     pub files: Vec<SupportFileDiagnostics>,
     pub usage_database: SupportUsageDatabaseDiagnostics,
-    pub session_database_count: usize,
-    pub indexed_session_count: usize,
+    pub session_database_count: Option<usize>,
+    pub indexed_session_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]

@@ -4,7 +4,7 @@ import { ThemeProvider } from "next-themes"
 
 import "./index.css"
 import { EditableContextMenu } from "./components/editable-context-menu.tsx"
-import { ErrorBoundary } from "./components/error-boundary.tsx"
+import { ErrorBoundary, StartupFallback } from "./components/error-boundary.tsx"
 
 const appModule = lazy(() => import("./App.tsx"))
 
@@ -31,23 +31,7 @@ createRoot(document.getElementById("root")!).render(
         storageKey="codex-tools-theme"
       >
         <EditableContextMenu />
-        <Suspense
-          fallback={
-            <main
-              role="status"
-              className="grid min-h-screen place-items-center p-6 text-center"
-            >
-              <div>
-                <h1 className="mb-2 text-xl font-medium">
-                  正在启动 Codex Tools
-                </h1>
-                <p className="text-sm text-muted-foreground">
-                  正在加载应用界面。
-                </p>
-              </div>
-            </main>
-          }
-        >
+        <Suspense fallback={<StartupFallback />}>
           {createElement(appModule)}
         </Suspense>
       </ThemeProvider>

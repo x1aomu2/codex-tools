@@ -70,6 +70,34 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe("价格规则的费用范围", () => {
+  it("点击空白模型框可以浏览并选择历史模型", async () => {
+    mount()
+    const input = screen.getByRole("combobox", {
+      name: "模型",
+    }) as HTMLInputElement
+    fireEvent.mouseDown(input, { button: 0 })
+    fireEvent.focus(input)
+    fireEvent.mouseUp(input)
+    fireEvent.click(input)
+    fireEvent.click(
+      await screen.findByRole("option", { name: rule.modelPattern })
+    )
+    expect(input.value).toBe(rule.modelPattern)
+  })
+  it("使用同一个模型输入框选择历史模型或输入新 ID", async () => {
+    mount()
+    const input = screen.getByRole("combobox", {
+      name: "模型",
+    }) as HTMLInputElement
+    fireEvent.focus(input)
+    fireEvent.keyDown(input, { key: "ArrowDown" })
+    const model = await screen.findByRole("option", { name: rule.modelPattern })
+    fireEvent.click(model)
+    expect(input.value).toBe(rule.modelPattern)
+    fireEvent.change(input, { target: { value: "custom-model" } })
+    expect(input.value).toBe("custom-model")
+  })
+
   it("在价格字段分组标明币种和计量单位，并展示生效与重算范围", () => {
     mount(rule)
     expect(
@@ -80,6 +108,25 @@ describe("价格规则的费用范围", () => {
     expect(screen.getByRole("button", { name: "保存并重算" })).toBeDefined()
   })
 
+  it("保留已有的按次固定费并展示在比较中的新旧两侧", async () => {
+    const priced = { ...rule, requestFeeUsd: "0.05" }
+    mount(undefined, [priced])
+    fireEvent.click(screen.getByRole("combobox", { name: "来源" }))
+    const source = await screen.findByRole("option", { name: provider.name })
+    fireEvent.pointerDown(source, { pointerType: "mouse" })
+    fireEvent.click(source)
+    fireEvent.change(screen.getByLabelText("模型", { exact: true }), {
+      target: { value: rule.modelPattern },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "按 Token 计价" }))
+    expect(screen.getAllByText(/每次请求 \$0\.05/)).toHaveLength(2)
+    fireEvent.click(screen.getByRole("button", { name: "更新并重算" }))
+    await waitFor(() =>
+      expect(callMock).toHaveBeenCalledWith("usage_save_pricing_rule", {
+        input: expect.objectContaining({ requestFeeUsd: "0.05" }),
+      })
+    )
+  })
   it("编辑已有规则时不随当前筛选范围改写生效时间和创建时间", async () => {
     mount(rule)
     fireEvent.click(screen.getByRole("button", { name: /保存/ }))
@@ -129,7 +176,19 @@ describe("价格规则的费用范围", () => {
       fireEvent.change(screen.getByLabelText("模型", { exact: true }), {
         target: { value: rule.modelPattern },
       })
-      fireEvent.click(screen.getByRole("button", { name: /保存/ }))
+      if (equivalent) {
+        expect(
+          screen.getByRole("dialog", { name: "更新价格规则" })
+        ).toBeDefined()
+        expect(screen.getByText("原价格")).toBeDefined()
+        expect(screen.getByText("新价格")).toBeDefined()
+        expect(screen.queryByRole("button", { name: "保存并重算" })).toBeNull()
+      }
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: equivalent ? "更新并重算" : "保存并重算",
+        })
+      )
       await waitFor(() =>
         expect(callMock).toHaveBeenCalledWith("usage_reprice", { range })
       )

@@ -1,6 +1,5 @@
 import { memo, type ReactNode } from "react"
 import {
-  ApiIcon,
   Delete02Icon,
   Edit02Icon,
   MoreHorizontalIcon,
@@ -23,7 +22,6 @@ import {
   ItemDescription,
   ItemFooter,
   ItemHeader,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item"
 import { Spinner } from "@/components/ui/spinner"
@@ -52,7 +50,6 @@ export const ConnectionItem = memo(function ConnectionItem({
   id,
   name,
   description,
-  details,
   active,
   canView,
   selected,
@@ -70,8 +67,7 @@ export const ConnectionItem = memo(function ConnectionItem({
   kind: ConnectionKind
   id: string
   name: string
-  description: string
-  details?: ReactNode
+  description: ReactNode
   active: boolean
   canView: boolean
   selected: boolean
@@ -92,16 +88,11 @@ export const ConnectionItem = memo(function ConnectionItem({
   return (
     <Item
       size="sm"
-      variant={active || selected ? "muted" : "outline"}
-      className="items-start"
+      variant="row"
+      className="items-start gap-1.5 border-border py-3"
       aria-label={`${kind === "account" ? "账号" : "API 服务"} ${name}`}
     >
       <ItemHeader className="min-h-5 items-start">
-        {kind === "provider" && (
-          <ItemMedia variant="icon">
-            <HugeiconsIcon icon={ApiIcon} />
-          </ItemMedia>
-        )}
         <ItemTitle
           className={
             kind === "account"
@@ -113,25 +104,27 @@ export const ConnectionItem = memo(function ConnectionItem({
         </ItemTitle>
         <ItemActions className="max-w-[45%] flex-wrap justify-end gap-1 self-start">
           {active && <Badge>当前</Badge>}
-          {selected && <Badge variant="secondary">已选</Badge>}
+          {selected && !active && (
+            <span className="text-xs text-muted-foreground">正在查看</span>
+          )}
           {unavailable && (
             <Badge variant="destructive">{unavailableLabel}</Badge>
           )}
         </ItemActions>
       </ItemHeader>
-      <ItemContent title={description} className="basis-full">
-        {details ? (
-          <>
-            <div
-              data-slot="item-description"
-              className="min-w-0 text-left text-sm font-normal text-muted-foreground"
-            >
-              {details}
-            </div>
-            <span className="sr-only">{description}</span>
-          </>
-        ) : (
+      <ItemContent
+        title={typeof description === "string" ? description : undefined}
+        className="basis-full"
+      >
+        {typeof description === "string" ? (
           <ItemDescription>{description}</ItemDescription>
+        ) : (
+          <div
+            data-slot="item-description"
+            className="min-w-0 text-left text-sm font-normal text-muted-foreground"
+          >
+            {description}
+          </div>
         )}
       </ItemContent>
       <ItemFooter className="justify-end gap-1.5">
@@ -152,24 +145,26 @@ export const ConnectionItem = memo(function ConnectionItem({
             className="mr-auto inline-flex h-6 min-w-8"
           />
         )}
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          disabled={frozen || active || activateDisabled}
-          aria-busy={activating}
-          onClick={onActivate}
-        >
-          {activating && <Spinner data-icon="inline-start" />}
-          设为当前
-        </Button>
+        {!active && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={frozen || activateDisabled}
+            aria-busy={activating}
+            onClick={onActivate}
+          >
+            {activating && <Spinner data-icon="inline-start" />}
+            设为当前
+          </Button>
+        )}
         <Tooltip>
           <TooltipTrigger
             render={
               <Button
                 type="button"
                 size="icon-xs"
-                variant="outline"
+                variant="ghost"
                 aria-label={`编辑${kind === "account" ? "账号" : "服务"}：${name}`}
                 disabled={frozen}
                 onClick={onEdit}
@@ -186,7 +181,8 @@ export const ConnectionItem = memo(function ConnectionItem({
               <Button
                 type="button"
                 size="icon-xs"
-                variant="destructive"
+                variant="ghost"
+                className="text-muted-foreground hover:text-destructive"
                 aria-label={`删除${kind === "account" ? "账号" : "服务"}：${name}`}
                 disabled={frozen}
                 onClick={onDelete}
@@ -242,7 +238,7 @@ export const EmptyConnectionItem = memo(function EmptyConnectionItem({
   label: string
 }) {
   return (
-    <Item size="xs" variant="outline">
+    <Item size="xs" variant="row">
       <ItemContent>
         <ItemDescription>{label}</ItemDescription>
       </ItemContent>

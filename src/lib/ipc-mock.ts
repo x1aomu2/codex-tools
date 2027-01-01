@@ -1,8 +1,11 @@
 import type { Command } from "@/lib/ipc"
+import { mockImportRows } from "./mock-import"
+import { identities } from "./connection-identity"
 import { isSingleDay } from "@/lib/format"
 import { sameHttpOrigin } from "@/lib/utils"
 import type {
   AccountQuota,
+  ConnectionConfirmation,
   ConfigPatchPreview,
   Dashboard,
   DeviceAuthPollResult,
@@ -13,6 +16,8 @@ import type {
   PricingRule,
   Provider,
   ProviderOverview,
+  ProxyImportResult,
+  SessionRepairPreview,
   ProviderSaveInput,
   ProviderTestResult,
   ResetCredit,
@@ -352,6 +357,92 @@ const mockRepair: RepairResult = {
   elapsedMs: 12,
 }
 
+if (mockEmptyConnections) {
+  mockProviders.length = 0
+  mockAccounts.length = 0
+}
+
+let accountSequence = 0
+const mockSubjects = new WeakMap<OfficialAccountView, string>()
+function sameImport(
+  account: OfficialAccountView,
+  accountId?: string,
+  email = "",
+  subject?: string
+) {
+  if (!accountId || account.accountId !== accountId) return false
+  const previous = mockSubjects.get(account)
+  if (previous && subject) return previous === subject
+  if (email && account.email)
+    return email.toLowerCase() === account.email.toLowerCase()
+  return !previous && !subject && !email && !account.email
+}
+let configuredApp: string | null = null
+function repairPreview(targetProvider: string): SessionRepairPreview {
+  const current = activeMockProvider() ? "custom" : "openai"
+  if (targetProvider !== current)
+    throw new Error("当前服务已变化，请重新确认。")
+  const ids = mockSessions
+    .filter((s) => s.provider !== current)
+    .map((s) => s.id)
+    .sort()
+  return {
+    targetProvider,
+    count: ids.length,
+    modelResetCount: 0,
+    scopeKey: JSON.stringify([
+      mockActiveState(),
+      activeMockProvider()?.baseUrl,
+      ids,
+    ]),
+  }
+}
+
+function checkTargets(
+  args: unknown,
+  kind: "account" | "provider",
+  ids: string[]
+) {
+  const check = (args as { confirmation?: ConnectionConfirmation }).confirmation
+  if (!check) return
+  const objects = identities({
+    officialAccounts: mockAccounts,
+    providers: mockProviders,
+  })
+  const matches = (
+    target: ConnectionConfirmation["active"],
+    item: (typeof objects)[number] | undefined
+  ) =>
+    !item
+      ? !target
+      : target?.kind === item.kind &&
+        target.id === item.id &&
+        target.name === item.name &&
+        target.accountId === item.accountId &&
+        target.baseUrl === item.baseUrl &&
+        target.email === item.email &&
+        target.remark === item.remark
+  if (
+    !matches(
+      check.active,
+      objects.find((a) => a.active)
+    ) ||
+    check.targets.length !== ids.length ||
+    !ids.every((id) =>
+      check.targets.some(
+        (t) =>
+          t.id === id &&
+          matches(
+            t,
+            objects.find((row) => row.kind === kind && row.id === id)
+          )
+      )
+    )
+  )
+    throw new Error("连接已变化，请重新确认。", {
+      cause: { code: "stale_operation" },
+    })
+}
 export async function mockCall(
   command: Command,
   args: unknown
@@ -359,14 +450,10 @@ export async function mockCall(
   await new Promise((resolve) => globalThis.setTimeout(resolve, 120))
   switch (command) {
     case "dashboard_get": {
-      const activeAccount = mockEmptyConnections
-        ? undefined
-        : mockAccounts.find((account) => account.active)
-      const activeProvider = mockEmptyConnections
-        ? undefined
-        : mockProviders.find((provider) => provider.active)
+      const activeAccount = activeMockAccount()
+      const activeProvider = activeMockProvider()
       return {
-        providerCount: mockEmptyConnections ? 0 : mockProviders.length,
+        providerCount: mockProviders.length,
         activeProvider: activeAccount
           ? `OpenAI · ${activeAccount.remark || activeAccount.name}`
           : activeProvider?.name,
@@ -392,9 +479,6 @@ export async function mockCall(
       } satisfies Dashboard
     }
     case "connections_list":
-      if (mockEmptyConnections) {
-        return { providers: [], officialAccounts: [] }
-      }
       return structuredClone({
         providers: mockProviders,
         officialAccounts: mockAccounts,
@@ -439,35 +523,43 @@ export async function mockCall(
       const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize))
       const page = Math.min(Math.max(1, requestedPage), pageCount)
       return {
-        items: filtered.slice((page - 1) * pageSize, page * pageSize),
+        items: structuredClone(
+          filtered.slice((page - 1) * pageSize, page * pageSize)
+        ),
         total: filtered.length,
         page,
         pageSize,
       }
     }
-    case "sessions_scan":
+    case "sessions_scan": {
+      const currentProvider = activeMockProvider() ? "custom" : "openai"
       return {
-        currentProvider: "openai",
-        targets: [
-          { id: "openai", sources: ["openai"], current: true, count: 12 },
-          { id: "custom", sources: ["custom"], current: false, count: 4 },
-        ],
-        rolloutFiles: 16,
-        sessionMetaCount: 16,
+        currentProvider,
+        repairCount: repairPreview(currentProvider).count,
+        targets: ["openai", "custom"].map((id) => ({
+          id,
+          sources: [id],
+          current: id === currentProvider,
+          count: mockSessions.filter((s) => s.provider === id).length,
+        })),
+        rolloutFiles: mockSessions.length,
+        sessionMetaCount: mockSessions.length,
         databases: [
           {
             path: "/Users/demo/.codex/state.sqlite",
             schema: "threads",
-            threadCount: 16,
+            threadCount: mockSessions.length,
           },
         ],
         warnings: [],
       } satisfies RepairScan
+    }
     case "sessions_sync_status": {
       const { threadIds } = args as { threadIds: string[] }
       return {
         connected: true,
-        message: "已连接 Codex，会话操作将自动同步。",
+        message: "会话同步已连接",
+        pendingThreadIds: [],
         threads: threadIds.map((threadId) => ({ threadId, state: "idle" })),
       } satisfies SessionSyncStatus
     }
@@ -494,7 +586,10 @@ export async function mockCall(
       const session = mockSessions[index]
       if (!session) throw new Error("会话已不存在，请刷新列表。")
       if (action === "delete") {
-        if (!confirmedThreadIds?.includes(threadId))
+        if (
+          !confirmedThreadIds?.includes(threadId) ||
+          new Set(confirmedThreadIds).size !== 1
+        )
           throw new Error("请先确认删除范围。")
         mockSessions.splice(index, 1)
       } else {
@@ -509,8 +604,30 @@ export async function mockCall(
               : "已取消归档。",
       }
     }
-    case "sessions_repair":
-      return mockRepair
+    case "sessions_prepare_repair":
+      return repairPreview((args as { targetProvider: string }).targetProvider)
+    case "sessions_repair": {
+      const { targetProvider, scopeKey } = args as {
+        targetProvider: string
+        scopeKey: string
+      }
+      const preview = repairPreview(targetProvider)
+      if (!preview.count || scopeKey !== preview.scopeKey)
+        throw new Error("会话修复范围已变化，请刷新并重新确认。")
+      for (const session of mockSessions) session.provider = targetProvider
+      return {
+        ...mockRepair,
+        targetProvider,
+        filesScanned: mockSessions.length,
+        filesOpened: mockSessions.length,
+        filesModified: preview.count,
+        filesSkipped: mockSessions.length - preview.count,
+        rowsUpdated: preview.count,
+        sessionMetaUpdated: preview.count,
+        databasesScanned: 1,
+        databasesUpdated: 1,
+      } satisfies RepairResult
+    }
     case "connections_activate_official": {
       const account =
         activeMockAccount() ??
@@ -526,16 +643,22 @@ export async function mockCall(
     }
     case "connections_activate": {
       const { id } = args as { id: string }
+      checkTargets(args, "provider", [id])
+      if (!mockProviders.find((p) => p.id === id)?.enabled)
+        throw new Error("服务不存在或已停用。")
       mockProviders.forEach((provider) => {
         provider.active = provider.id === id
       })
       mockAccounts.forEach((account) => {
         account.active = false
       })
-      return mockRepair
+      return { ...mockRepair, targetProvider: "custom" }
     }
     case "connections_activate_account": {
       const { id } = args as { id: string }
+      checkTargets(args, "account", [id])
+      if (!mockAccounts.some((a) => a.id === id))
+        throw new Error("账号不存在。")
       mockAccounts.forEach((account) => {
         account.active = account.id === id
       })
@@ -635,13 +758,27 @@ export async function mockCall(
       } satisfies SupportDiagnostics
     }
     case "settings_get_codex_app":
-      return { detected: "/Applications/Codex.app" }
+      return {
+        configured: configuredApp,
+        configuredValid: Boolean(configuredApp),
+        detected:
+          configuredApp ??
+          (typeof navigator !== "undefined" &&
+          /Windows/i.test(navigator.userAgent)
+            ? "C:\\Apps\\Codex.exe"
+            : "/Applications/Codex.app"),
+      }
     case "settings_model_unlock_status": {
       const models = activeMockProviderModels()
       return {
         appFound: true,
         appRunning: true,
         debugPort: 9222,
+        state: models.length
+          ? "active"
+          : mockAccounts.some((account) => account.active)
+            ? "official"
+            : "empty",
         injected: models.length > 0,
         modelCount: models.length,
         models,
@@ -842,15 +979,14 @@ export async function mockCall(
       })
       return accounts.map(({ account }) => account)
     }
-    case "connections_delete_account": {
-      const { id } = args as { id: string }
-      const index = mockAccounts.findIndex((account) => account.id === id)
-      if (index >= 0) mockAccounts.splice(index, 1)
-      return undefined
-    }
+    case "connections_delete_account":
     case "connections_delete_accounts": {
-      const { ids } = args as { ids: string[] }
+      const ids =
+        command === "connections_delete_account"
+          ? [(args as { id: string }).id]
+          : (args as { ids: string[] }).ids
       const uniqueIds = new Set(ids)
+      checkTargets(args, "account", [...uniqueIds])
       const accounts = [...uniqueIds].map((id) => {
         const account = mockAccounts.find((candidate) => candidate.id === id)
         if (!account) throw new Error(`账号不存在：${id}`)
@@ -867,8 +1003,12 @@ export async function mockCall(
     }
     case "connections_delete_provider": {
       const { id } = args as { id: string }
+      checkTargets(args, "provider", [id])
       const index = mockProviders.findIndex((provider) => provider.id === id)
-      if (index >= 0) mockProviders.splice(index, 1)
+      if (index < 0) throw new Error("服务不存在。")
+      if (mockProviders[index]?.active)
+        throw new Error("正在使用此服务，切换后才能删除。")
+      mockProviders.splice(index, 1)
       return undefined
     }
     case "connections_refresh_all_quota":
@@ -941,32 +1081,48 @@ export async function mockCall(
       return structuredClone(saved)
     }
     case "connections_import_cookie": {
-      const input = args as {
-        name?: string
-        accountId?: string
-        content?: string
-      }
-      const id = `account-cookie-${Date.now()}`
-      const account: OfficialAccountView = {
-        id,
-        name: input.name?.trim() || "Cookie 账号",
-        remark: "",
-        accountId: input.accountId?.trim() || id,
-        email: "",
-        source: "proxy_import",
-        expiresAt: null,
-        credentialRefresh: { status: "not_refreshable" },
-        quota: { status: "never" },
-        active: false,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }
-      mockAccounts.push(account)
+      const rows = await mockImportRows(
+        args as Parameters<typeof mockImportRows>[0]
+      )
+      const accounts = rows.map(
+        ({ name, accountId, email, subject }): OfficialAccountView => {
+          const existing = mockAccounts.find((a) =>
+            sameImport(a, accountId, email, subject)
+          )
+          if (existing) {
+            existing.name = name
+            existing.email = email ?? ""
+            existing.updatedAt = Date.now()
+            if (subject) mockSubjects.set(existing, subject)
+            else mockSubjects.delete(existing)
+            return existing
+          }
+          const id = `account-cookie-${++accountSequence}`
+          const account: OfficialAccountView = {
+            id,
+            name,
+            accountId: accountId ?? id,
+            remark: "",
+            email: email ?? "",
+            source: "proxy_import",
+            expiresAt: null,
+            credentialRefresh: { status: "not_refreshable" },
+            quota: { status: "never" },
+            active: false,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          }
+          if (subject) mockSubjects.set(account, subject)
+          mockAccounts.push(account)
+          return account
+        }
+      )
       return {
-        accounts: [account],
-        savedCount: 1,
-        detectedFormats: ["Cookie 登录数据"],
-      }
+        accounts: structuredClone(accounts),
+        savedCount: accounts.length,
+        detectedFormats: [...new Set(rows.map((r) => r.format))],
+        partial: null,
+      } satisfies ProxyImportResult
     }
     case "connections_login_start":
       return {
@@ -993,7 +1149,13 @@ export async function mockCall(
       return []
     case "usage_save_pricing_rule":
       return (args as { input: PricingRule }).input
-    case "settings_save_codex_app_path":
+    case "settings_save_codex_app_path": {
+      const path = (args as { path: string | null }).path?.trim() || null
+      if (path && !/(?:Codex\.exe|Codex\.app)$/i.test(path))
+        throw new Error("应用路径无效。")
+      configuredApp = path
+      return undefined
+    }
     case "settings_apply_activation":
     case "connections_open_login_page":
     case "usage_delete_pricing_rule":
@@ -1010,9 +1172,17 @@ export async function mockCall(
       const models = activeMockProviderModels()
       return {
         port: 9222,
+        launch: command === "settings_unlock_models" ? "manual" : "reused",
+        state: models.length
+          ? "active"
+          : mockAccounts.some((account) => account.active)
+            ? "official"
+            : "empty",
         injected: models.length > 0,
         modelCount: models.length,
-        message: "Codex 已启动",
+        message: models.length
+          ? "模型列表已解锁。"
+          : "当前没有需要解锁的模型。",
       }
     }
     default: {

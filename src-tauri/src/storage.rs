@@ -14,6 +14,70 @@ use std::{
 #[cfg(any(target_os = "macos", test))]
 mod rollout_exchange;
 
+impl ConnectionConfirmation {
+    // Compare the actual removal set (including aliases) inside the store transaction.
+    fn verify(
+        &self,
+        state: &AppConfig,
+        kind: &str,
+        ids: &BTreeSet<String>,
+    ) -> Result<(), AppError> {
+        let changed = || AppError::ConnectionChanged;
+        let mut expected = self
+            .targets
+            .iter()
+            .map(|item| (&item.id, item))
+            .collect::<BTreeMap<_, _>>();
+        if self.targets.len() != ids.len() || expected.len() != ids.len() || ids.is_empty() {
+            return Err(changed());
+        }
+        let mut active = None;
+        for account in &state.official_accounts {
+            let id = &account.id;
+            let matches = |item: &ConnectionIdentity| {
+                item.kind == "account"
+                    && &item.id == id
+                    && item.name == account.name
+                    && item.account_id.as_ref() == Some(&account.account_id)
+                    && item.email.as_ref() == Some(&account.email)
+                    && item.remark.as_ref() == Some(&account.remark)
+            };
+            if kind == "account" && ids.contains(id) && !expected.remove(id).is_some_and(matches) {
+                return Err(changed());
+            }
+            if matches!(state.active.kind, ActiveKind::Official)
+                && state.active.account_id.as_ref() == Some(id)
+            {
+                active = Some(self.active.as_ref().is_some_and(matches));
+            }
+        }
+        for provider in &state.providers {
+            let id = &provider.id;
+            let matches = |item: &ConnectionIdentity| {
+                item.kind == "provider"
+                    && &item.id == id
+                    && item.name == provider.name
+                    && item.base_url.as_ref() == Some(&provider.base_url)
+            };
+            if kind == "provider" && ids.contains(id) && !expected.remove(id).is_some_and(matches) {
+                return Err(changed());
+            }
+            if matches!(state.active.kind, ActiveKind::Provider)
+                && state.active.provider_id.as_ref() == Some(id)
+            {
+                active = Some(self.active.as_ref().is_some_and(matches));
+            }
+        }
+        if !expected.is_empty()
+            || !active
+                .unwrap_or(matches!(state.active.kind, ActiveKind::None) && self.active.is_none())
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 const MAX_SAVED_PROVIDERS: usize = 500;
 pub(crate) const MAX_SAVED_OPENAI_ACCOUNTS: usize = 500;
 pub(crate) const MAX_EMAIL_CHARS: usize = 320;
@@ -799,8 +863,19 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn connections_delete_provider(&self, id: &str) -> Result<(), AppError> {
+        self.delete_provider_checked(id, None)
+    }
+    pub fn delete_provider_checked(
+        &self,
+        id: &str,
+        confirmation: Option<&ConnectionConfirmation>,
+    ) -> Result<(), AppError> {
         self.remove_connection(|state| {
+            if let Some(check) = confirmation {
+                check.verify(state, "provider", &BTreeSet::from([id.to_owned()]))?;
+            }
             if state.active.provider_id.as_deref() == Some(id) {
                 return Err(AppError::InvalidConfig(
                     "正在使用此服务，切换后才能删除。".into(),
@@ -927,6 +1002,14 @@ impl Store {
         })
     }
 
+    pub(crate) fn check_activation(
+        &self,
+        check: &ConnectionConfirmation,
+        kind: &str,
+        id: &str,
+    ) -> Result<(), AppError> {
+        self.read(|state| check.verify(state, kind, &BTreeSet::from([id.to_owned()])))?
+    }
     pub fn provider_overview(&self) -> Result<ProviderOverview, AppError> {
         let state = self.read_state()?;
         let providers = state
@@ -1619,6 +1702,13 @@ impl Store {
     }
 
     pub fn delete_official_accounts(&self, ids: Vec<String>) -> Result<(), AppError> {
+        self.delete_accounts_checked(ids, None)
+    }
+    pub fn delete_accounts_checked(
+        &self,
+        ids: Vec<String>,
+        confirmation: Option<&ConnectionConfirmation>,
+    ) -> Result<(), AppError> {
         self.remove_connection(|state| {
             let ids = ids.into_iter().collect::<BTreeSet<_>>();
             let deleted_accounts = state
@@ -1671,6 +1761,9 @@ impl Store {
                 })
                 .map(|account| account.id.clone())
                 .collect::<BTreeSet<_>>();
+            if let Some(check) = confirmation {
+                check.verify(state, "account", &removed_ids)?;
+            }
             state.official_accounts.retain(|account| {
                 !deleted_identity_ids.contains(&canonical_official_account_id(account))
             });
@@ -3377,16 +3470,47 @@ pub(crate) fn secure_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// std::fs supports long paths, but the direct Win32 calls below also receive
+// generated staging and backup names, often longer than the live filename.
+// Resolve dot segments without following the final component or any symlinks.
+#[cfg(windows)]
+fn publication_path(path: &Path) -> std::io::Result<windows::core::HSTRING> {
+    use std::{
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    use windows::core::HSTRING;
+
+    let absolute = std::path::absolute(path)?;
+    let wide = absolute.as_os_str().encode_wide().collect::<Vec<_>>();
+    if wide.len() < 248 {
+        return Ok(HSTRING::from_wide(&wide));
+    }
+    let Some(Component::Prefix(prefix)) = absolute.components().next() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "无效的 Windows 路径",
+        ));
+    };
+    let (base, suffix) = match prefix.kind() {
+        Prefix::Disk(_) => (r"\\?\", &wide[..]),
+        Prefix::UNC(_, _) => (r"\\?\UNC\", &wide[2..]),
+        _ => return Ok(HSTRING::from_wide(&wide)),
+    };
+    let extended = base
+        .encode_utf16()
+        .chain(suffix.iter().copied())
+        .collect::<Vec<_>>();
+    Ok(HSTRING::from_wide(&extended))
+}
+
 #[cfg(windows)]
 fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
-    use windows::{
-        Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        },
-        core::HSTRING,
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    let from = HSTRING::from(source.as_os_str());
-    let to = HSTRING::from(target.as_os_str());
+    let from = publication_path(source)?;
+    let to = publication_path(target)?;
     unsafe {
         MoveFileExW(
             &from,
@@ -3399,12 +3523,12 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn replace_with_backup_windows(source: &Path, target: &Path) -> anyhow::Result<PathBuf> {
-    use windows::{Win32::Storage::FileSystem::ReplaceFileW, core::HSTRING};
+    use windows::Win32::Storage::FileSystem::ReplaceFileW;
 
-    let from = HSTRING::from(source.as_os_str());
-    let to = HSTRING::from(target.as_os_str());
+    let from = publication_path(source)?;
+    let to = publication_path(target)?;
     replace_existing_windows(target, |backup| {
-        let backup_name = HSTRING::from(backup.as_os_str());
+        let backup_name = publication_path(backup)?;
         unsafe {
             ReplaceFileW(&to, &from, &backup_name, Default::default(), None, None)?;
         }
@@ -3414,14 +3538,11 @@ fn replace_with_backup_windows(source: &Path, target: &Path) -> anyhow::Result<P
 
 #[cfg(windows)]
 fn move_if_absent_windows(source: &Path, target: &Path) -> anyhow::Result<()> {
-    use windows::{
-        Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW},
-        core::HSTRING,
-    };
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     unsafe {
         MoveFileExW(
-            &HSTRING::from(source.as_os_str()),
-            &HSTRING::from(target.as_os_str()),
+            &publication_path(source)?,
+            &publication_path(target)?,
             MOVEFILE_WRITE_THROUGH,
         )?;
     }
@@ -5822,6 +5943,55 @@ mod tests {
             crate::provider_sync::wait_for_windows_repair_cleanup([live]).unwrap(),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_preserves_unc_and_extended_paths() {
+        let tail = "a".repeat(235);
+        let unc = format!(r"\\server\share\folder\{tail}\test.txt");
+        let expected = format!(r"\\?\UNC\server\share\folder\{tail}\test.txt");
+        for path in [&unc, &expected] {
+            assert_eq!(
+                publication_path(Path::new(path)).unwrap().to_string_lossy(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_handles_long_stage_and_backup_names() {
+        use std::os::windows::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp.path().to_path_buf();
+        while dir.as_os_str().encode_wide().count() < 219 {
+            dir.push("sessions-测试");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-history.jsonl");
+        assert!(temporary_path(&path).as_os_str().encode_wide().count() >= 260);
+        atomic_write(&path, b"first").unwrap();
+        atomic_write(&path, b"second").unwrap();
+        assert!(
+            atomic_write_if_unchanged(&path, b"second", b"third")
+                .unwrap()
+                .written()
+        );
+        assert!(
+            !atomic_write_if_unchanged(&path, b"second", b"stale")
+                .unwrap()
+                .written()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        let moved = dir.join("another-rollout.jsonl");
+        move_if_absent_windows(&path, &moved).unwrap();
+        fs::write(&path, b"external").unwrap();
+        assert!(move_if_absent_windows(&moved, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert_eq!(fs::read(&moved).unwrap(), b"third");
+        assert_no_pending_windows_names(&path);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[cfg(windows)]

@@ -1,16 +1,25 @@
-import { formatDate } from "@/lib/format"
 import { call } from "@/lib/ipc"
+import { identities } from "@/lib/connection-identity"
+import type { ActionFeedback } from "@/hooks/use-async-action"
 import type {
   CredentialMaintenanceResult,
+  ConnectionConfirmation,
   OfficialAccountView,
+  ProviderOverview,
   Provider,
   ProviderSaveInput,
   RepairResult,
 } from "@/types"
 
-import { displayQuotaWindows } from "./quota-estimate"
-
 export type ConnectionKind = "account" | "provider"
+
+export const connectionModes = [
+  { value: "browser", label: "OpenAI 授权" },
+  { value: "cookie", label: "导入 Cookie" },
+  { value: "api", label: "添加 API 服务" },
+] as const
+
+export type AddConnectionMode = (typeof connectionModes)[number]["value"]
 
 export const emptyProvider = (): Provider => ({
   id: "",
@@ -141,34 +150,6 @@ export function credentialRefreshText(account: OfficialAccountView) {
   }
 }
 
-/** 手动检查只报告实际 outcome，避免把 Codex 接管或无变更说成“已更新”。 */
-export function credentialMaintenanceMessage(
-  result: CredentialMaintenanceResult
-) {
-  if (result.account.credentialRefresh.status === "reauthentication_required") {
-    return "需要重新登录"
-  }
-  if (result.account.credentialRefresh.status === "not_refreshable") {
-    return "不可自动刷新：缺少可刷新凭据"
-  }
-  switch (result.outcome) {
-    case "refreshed":
-      return "登录凭据已刷新"
-    case "synced_from_codex":
-      return "已同步 Codex 最新凭据"
-    case "managed_by_codex":
-      return "由 Codex 维护"
-    case "unchanged":
-      return "未到自动刷新时间，已完成登录检查"
-    case "waiting_retry":
-      return "正在等待重试，未重复消耗登录凭据"
-    case "reauthentication_required":
-      return "需要重新登录"
-    case "not_refreshable":
-      return "不可自动刷新：缺少可刷新凭据"
-  }
-}
-
 /** 登录状态只能来自在线验证，不能由本地过期时间或维护成功推断。 */
 export function loginVerificationText(account: OfficialAccountView) {
   switch (account.credentialRefresh.verification) {
@@ -217,26 +198,9 @@ export function quotaStatusText(
   }
 }
 
-export function accountDescription(account: OfficialAccountView) {
-  const quotaWindows = displayQuotaWindows(account.quota).sort(
-    (left, right) => left.windowSeconds - right.windowSeconds
-  )
-  const quotaText = quotaWindows.length
-    ? quotaWindows
-        .map(
-          (quota) =>
-            `${quota.label} 剩余 ${quota.remainingPercent.toFixed(1)}% · 重置 ${quota.resetAt ? formatDate(quota.resetAt, true) : "—"}`
-        )
-        .join("；")
-    : quotaStatusText(account)
-  const identityText =
-    account.email.trim() || account.name.trim() || "OpenAI 账号"
-  return `${accountPlanText(account)} · ${quotaText} · ${identityText}`
-}
-
 export function accountPlanText(account: OfficialAccountView) {
   const planType = account.quota.planType?.trim()
-  if (!planType) return "OpenAI"
+  if (!planType || /^(openai|unknown)$/i.test(planType)) return ""
   switch (planType.toLowerCase()) {
     case "plus":
       return "Plus"
@@ -263,20 +227,117 @@ export type FallbackCandidate = {
 }
 
 export function repairWarning(result: RepairResult) {
-  const details: string[] = []
-  if (!result.repairComplete) {
-    details.push("会话归属修复未完成，切换已回滚")
-  }
-  if (result.filesFailed > 0) {
+  const details = []
+  if (result.filesFailed > 0)
     details.push(`${result.filesFailed} 个会话文件修复失败`)
+  if (result.verificationPassed === false && result.repairComplete)
+    details.push("会话归属尚未核实")
+  details.push(...result.warnings.slice(0, 2))
+  if (!result.repairComplete) return ["切换已回滚", ...details].join("，")
+  return details.length ? [...new Set(details)].join("；") : undefined
+}
+
+export async function activateConfirmed(
+  data: ProviderOverview,
+  kind: ConnectionKind,
+  id: string
+) {
+  const all = identities(data)
+  const target = all.find((t) => t.kind === kind && t.id === id)
+  if (!target) throw new Error("连接已变化，请重新确认。")
+  const confirmation = {
+    targets: [target],
+    active: all.find((item) => item.active),
   }
-  if (result.warnings.length > 0) {
-    details.push(result.warnings.slice(0, 2).join("；"))
+  return kind === "account"
+    ? call("connections_activate_account", { id, confirmation })
+    : call("connections_activate", { id, confirmation })
+}
+
+export function activationFeedback(result: RepairResult): ActionFeedback {
+  const warning = repairWarning(result)
+  if (!result.repairComplete)
+    return {
+      title: "切换失败，已恢复原连接",
+      type: "error",
+      description: result.warnings[0],
+    }
+  return warning
+    ? {
+        title: "连接已切换，会话修复有警告",
+        description: warning,
+        type: "warning",
+      }
+    : { title: "连接已切换", type: "success" }
+}
+
+export function loginFeedback(
+  result: CredentialMaintenanceResult
+): ActionFeedback {
+  const { account, outcome } = result
+  const { status, verification } = account.credentialRefresh
+  if (
+    outcome === "reauthentication_required" ||
+    status === "reauthentication_required" ||
+    verification === "invalid"
+  )
+    return { title: "需要重新登录", type: "error" }
+  if (status === "waiting_retry" || outcome === "waiting_retry")
+    return { title: "等待重试", type: "warning" }
+  if (status === "not_refreshable" || outcome === "not_refreshable")
+    return {
+      title: "无法自动刷新登录",
+      type: "warning",
+      description: "缺少可刷新凭据",
+    }
+  const title = {
+    refreshed: "登录凭据已刷新",
+    synced_from_codex: "已同步 Codex 最新凭据",
+    managed_by_codex: "由 Codex 维护",
+    unchanged: "未到自动刷新时间，已完成登录检查",
+  }[outcome]
+  if (
+    verification === "check_failed" ||
+    verification === "workspace_or_permission"
+  )
+    return {
+      title,
+      type: "warning",
+      description: loginVerificationText(account),
+    }
+  return {
+    title,
+    type:
+      outcome === "refreshed" || outcome === "synced_from_codex"
+        ? "success"
+        : "info",
   }
-  if (details.length === 0) return undefined
-  return result.repairComplete === false
-    ? `切换已回滚：${details.join("；")}`
-    : `连接已切换，但${details.join("；")}`
+}
+
+export function modelSummary(
+  provider: Provider,
+  sync?: { empty: boolean; error?: string }
+) {
+  const available = effectiveModelsOf(provider)
+  const selected = new Set(provider.selectedModels ?? available)
+  const count = available.length
+    ? `已选 ${available.filter((m) => selected.has(m)).length} / ${available.length}`
+    : ""
+  if (sync?.error)
+    return ["同步失败", sync.error === "同步失败" ? "" : sync.error, count]
+      .filter(Boolean)
+      .join(" · ")
+  if (sync?.empty) {
+    if (!count) return "暂无可用模型"
+    return (
+      (provider.availableModels?.length
+        ? "服务返回为空，保留上次列表"
+        : "仅自定义模型") +
+      " · " +
+      count
+    )
+  }
+  return count || (provider.id ? "暂无模型" : "尚未同步模型")
 }
 
 export function buildFallbackCandidates(
@@ -324,22 +385,41 @@ export function buildFallbackCandidates(
 }
 
 export async function switchActiveConnection(
-  candidates: FallbackCandidate[]
-): Promise<{ switchedId?: string; repair?: RepairResult; error?: unknown }> {
+  candidates: FallbackCandidate[],
+  check?: (target: FallbackCandidate) => ConnectionConfirmation
+): Promise<{
+  switchedId?: string
+  switchedKind?: ConnectionKind
+  repair?: RepairResult
+  error?: unknown
+}> {
   let lastError: unknown
   for (const candidate of candidates) {
     try {
+      const args = {
+        id: candidate.id,
+        ...(check ? { confirmation: check(candidate) } : {}),
+      }
       const repair = await (candidate.kind === "account"
-        ? call("connections_activate_account", { id: candidate.id })
-        : call("connections_activate", { id: candidate.id }))
+        ? call("connections_activate_account", args)
+        : call("connections_activate", args))
       if (repair?.repairComplete === false) {
         throw new Error(
           repairWarning(repair) ?? "会话归属修复未完成，连接已回滚，请稍后重试"
         )
       }
-      return { switchedId: candidate.id, repair }
+      return { switchedId: candidate.id, switchedKind: candidate.kind, repair }
     } catch (reason) {
       lastError = reason
+      const failure = reason instanceof Error ? reason.cause : reason
+      if (
+        check &&
+        failure &&
+        typeof failure === "object" &&
+        "code" in failure &&
+        failure.code === "stale_operation"
+      )
+        break
     }
   }
   return { error: lastError }

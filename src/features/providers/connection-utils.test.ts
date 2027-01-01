@@ -1,16 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { createElement } from "react"
+import { formatDate } from "@/lib/format"
+import { renderToStaticMarkup } from "react-dom/server"
 import type { OfficialAccountView, Provider, RepairResult } from "@/types"
-
+import { AccountConnectionDetails } from "./connection-manager-sheet"
+import { toast } from "@/components/ui/toast"
+import { deleteConfirmed, deletionPlan } from "./connection-deletion"
+import { estimateFeedback } from "./quota-estimate"
 vi.mock("@/lib/ipc", () => ({ call: vi.fn() }))
-
 import {
   addCustomModelTo,
+  modelSummary,
+  loginFeedback,
+  activationFeedback,
   allModelsSelected,
-  accountDescription,
   accountWorkspaceIsDeactivated,
   buildFallbackCandidates,
-  credentialMaintenanceMessage,
   credentialRefreshText,
   loginVerificationText,
   effectiveModelsOf,
@@ -77,6 +83,22 @@ const makeProvider = (overrides: Partial<Provider> = {}): Provider => ({
   ...overrides,
 })
 
+it("服务返回空列表与损坏的响应不混淆，保留已选计数和上次缓存", () => {
+  const provider = makeProvider({
+    availableModels: ["a", "b"],
+    selectedModels: ["a"],
+  })
+  expect(modelSummary(provider, { empty: true })).toBe(
+    "服务返回为空，保留上次列表 · 已选 1 / 2"
+  )
+  expect(modelSummary(provider, { empty: false, error: "格式错误" })).toBe(
+    "同步失败 · 格式错误 · 已选 1 / 2"
+  )
+  expect(
+    modelSummary(makeProvider({ customModels: ["custom"] }), { empty: true })
+  ).toBe("仅自定义模型 · 已选 1 / 1")
+})
+
 const repair = (overrides: Partial<RepairResult> = {}): RepairResult => ({
   targetProvider: "openai",
   filesScanned: 0,
@@ -96,6 +118,106 @@ const repair = (overrides: Partial<RepairResult> = {}): RepairResult => ({
   ...overrides,
 })
 
+describe("按业务结果反馈", () => {
+  afterEach(() => {
+    vi.mocked(call).mockReset()
+    vi.restoreAllMocks()
+  })
+  it.each([
+    ["waiting_retry", "等待重试", "warning"],
+    ["reauthentication_required", "需要重新登录", "error"],
+    ["not_refreshable", "无法自动刷新登录", "warning"],
+    ["refreshed", "登录凭据已刷新", "success"],
+  ] as const)("登录维护 %s 不混用成功状态", (outcome, title, type) => {
+    expect(loginFeedback({ account: makeAccount(), outcome })).toMatchObject({
+      title,
+      type,
+    })
+  })
+  it("范围变化根据结构化状态停止，不能继续尝试另一个备用连接", async () => {
+    vi.mocked(call).mockRejectedValueOnce(
+      new Error("目标变化", { cause: { code: "stale_operation" } })
+    )
+    const result = await switchActiveConnection(
+      [
+        { id: "one", kind: "account" },
+        { id: "two", kind: "provider" },
+      ],
+      () => ({ targets: [] })
+    )
+    expect(result.switchedId).toBeUndefined()
+    expect(call).toHaveBeenCalledTimes(1)
+  })
+  it("区分会话修复警告与回滚", () => {
+    expect(activationFeedback(repair({ verificationPassed: false })).type).toBe(
+      "warning"
+    )
+    expect(activationFeedback(repair({ repairComplete: false })).type).toBe(
+      "error"
+    )
+  })
+  it("额度估算按窗口合并相同错误并区分全失败", () => {
+    const a = {
+      windowSeconds: 18000,
+      success: false,
+      reason: "样本不足",
+      resetAt: 0,
+    }
+    const b = { ...a, windowSeconds: 604800 }
+    expect(estimateFeedback({ windows: [a, b] })).toMatchObject({
+      type: "error",
+      title: "全部额度估算失败",
+      description: "5H、7D：样本不足",
+    })
+    expect(
+      estimateFeedback({ windows: [a, { ...b, success: true }] })
+    ).toMatchObject({ type: "warning", title: "5H 估算失败" })
+  })
+  it.each(["changed", "switch", "delete", "warning", "success"])(
+    "区分删除各个阶段 %s",
+    async (stage) => {
+      const data = {
+        officialAccounts: [makeAccount({ active: true })],
+        providers: [makeProvider({ hasApiKey: true })],
+      }
+      const plan = deletionPlan(data, "account", new Set(["a1"]))!
+      const spy = vi.spyOn(toast, "add").mockImplementation(() => "")
+      vi.mocked(call).mockResolvedValueOnce(
+        stage === "changed" ? { ...data, providers: [] } : data
+      )
+      if (stage === "switch")
+        vi.mocked(call).mockRejectedValueOnce(new Error("无法切换"))
+      else
+        vi.mocked(call).mockResolvedValueOnce(
+          repair({ warnings: stage === "warning" ? ["文件占用"] : [] })
+        )
+      if (stage === "delete")
+        vi.mocked(call).mockRejectedValueOnce(new Error("写入失败"))
+      else vi.mocked(call).mockResolvedValueOnce(undefined)
+      const clear = vi.fn()
+      const success = await deleteConfirmed(plan, "a1", vi.fn(), clear)
+      if (stage === "changed" || stage === "switch")
+        expect(clear).not.toHaveBeenCalled()
+      else expect(clear).toHaveBeenCalledExactlyOnceWith("p1")
+      expect(success).toBe(["warning", "success"].includes(stage))
+      expect(call).toHaveBeenCalledTimes(
+        stage === "changed" ? 1 : stage === "switch" ? 2 : 3
+      )
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: !success
+            ? "error"
+            : stage === "warning"
+              ? "warning"
+              : "success",
+          title: expect.stringContaining(
+            stage === "delete" ? "已切换至" : success ? "已删除" : "未执行删除"
+          ),
+        })
+      )
+    }
+  )
+})
 describe("providerSaveInputOf", () => {
   it("将默认全选明确序列化为 null", () => {
     const input = providerSaveInputOf(
@@ -163,7 +285,7 @@ describe("repairWarning", () => {
 
   it("reports a rolled-back switch when repair did not complete", () => {
     expect(repairWarning(repair({ repairComplete: false }))).toContain(
-      "切换已回滚：会话归属修复未完成，切换已回滚"
+      "切换已回滚"
     )
   })
 
@@ -261,12 +383,15 @@ describe("账号额度摘要", () => {
         makeQuotaWindow(604_800, 20, 1_800_604_800),
         makeQuotaWindow(18_000, 80, 1_800_018_000)
       ),
-      expected: ["5H 剩余 80.0% · 重置", "7D 剩余 20.0% · 重置"],
+      expected: [
+        `5H 80.0% 可用 ${formatDate(1_800_018_000, true)} 重置`,
+        `7D 20.0% 可用 ${formatDate(1_800_604_800, true)} 重置`,
+      ],
     },
     {
       name: "仅 5H",
       quota: makeWindowedQuota(makeQuotaWindow(18_000, 75, 1_800_018_000)),
-      expected: ["5H 剩余 75.0% · 重置"],
+      expected: [`5H 75.0% 可用 ${formatDate(1_800_018_000, true)} 重置`],
       absent: ["7D"],
     },
     {
@@ -275,18 +400,18 @@ describe("账号额度摘要", () => {
         undefined,
         makeQuotaWindow(604_800, 65, 1_800_604_800)
       ),
-      expected: ["7D 剩余 65.0% · 重置"],
+      expected: [`7D 65.0% 可用 ${formatDate(1_800_604_800, true)} 重置`],
       absent: ["5H"],
     },
     {
       name: "保留 0.0%",
       quota: makeWindowedQuota(makeQuotaWindow(18_000, 0, 1_800_018_000)),
-      expected: ["5H 剩余 0.0% · 重置"],
+      expected: [`5H 0.0% 可用 ${formatDate(1_800_018_000, true)} 重置`],
     },
     {
       name: "缺少 resetAt",
       quota: makeWindowedQuota(makeQuotaWindow(18_000, 50)),
-      expected: ["5H 剩余 50.0% · 重置 —"],
+      expected: ["5H 50.0% 可用 重置时间未知"],
     },
     {
       name: "无窗口 never 状态",
@@ -302,7 +427,13 @@ describe("账号额度摘要", () => {
       expected: ["额度接口暂时不可用（HTTP 500）"],
     },
   ] as const)("$name", ({ quota, expected, absent = [] }) => {
-    const summary = accountDescription(makeAccount({ quota }))
+    const summary = renderToStaticMarkup(
+      createElement(AccountConnectionDetails, {
+        account: makeAccount({ quota }),
+      })
+    )
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\s+/g, " ")
     const indexes = expected.map((fragment) => summary.indexOf(fragment))
 
     expect(indexes.every((index) => index >= 0)).toBe(true)
@@ -341,30 +472,30 @@ describe("凭据自动维护状态", () => {
 
   it("按实际 outcome 显示检查结果而非一律声称已更新", () => {
     expect(
-      credentialMaintenanceMessage({
+      loginFeedback({
         account: makeAccount({ credentialRefresh: { status: "healthy" } }),
         outcome: "synced_from_codex",
-      })
+      }).title
     ).toBe("已同步 Codex 最新凭据")
     expect(
-      credentialMaintenanceMessage({
+      loginFeedback({
         account: makeAccount({
           credentialRefresh: { status: "reauthentication_required" },
         }),
         outcome: "unchanged",
-      })
+      }).title
     ).toBe("需要重新登录")
   })
 
   it("不可刷新时不误报未到刷新时间", () => {
     expect(
-      credentialMaintenanceMessage({
+      loginFeedback({
         account: makeAccount({
           credentialRefresh: { status: "not_refreshable" },
         }),
         outcome: "not_refreshable",
-      })
-    ).toBe("不可自动刷新：缺少可刷新凭据")
+      }).title
+    ).toBe("无法自动刷新登录")
   })
 
   it("不把本地维护成功误显示为在线登录有效", () => {

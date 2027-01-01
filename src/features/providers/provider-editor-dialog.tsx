@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react"
+import { memo, useCallback, useMemo, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -87,6 +87,7 @@ export function cloneProviderForEditing(provider: Provider): Provider {
 
 type ProviderEditorDialogProps = {
   open: boolean
+  modelSync?: { empty: boolean; error?: string }
   onOpenChange: (open: boolean) => void
   provider: Provider
   onProviderChange: (
@@ -178,6 +179,7 @@ function ProviderEditorDialogContent({
 
 export function ProviderEditorForm({
   provider,
+  modelSync,
   onProviderChange,
   onSaved,
   onCancel,
@@ -189,6 +191,7 @@ export function ProviderEditorForm({
   const { busy, begin, end } = useAsyncAction<"save">()
   const saving = busy === "save"
   const [modelSearch, setModelSearch] = useState("")
+  const contextInput = useRef<HTMLInputElement>(null)
   const [customModelDraft, setCustomModelDraft] = useState("")
   const [savedBaseUrl] = useState(provider.baseUrl)
   const originChanged =
@@ -206,13 +209,10 @@ export function ProviderEditorForm({
 
   const save = async () => {
     if (!isValidContextWindowOverride(contextWindowOverrideDraft)) {
-      toast.add({
-        title: "上下文窗口无效",
-        description: "请输入大于 0 的整数 token。",
-        type: "error",
-      })
+      contextInput.current?.focus()
       return
     }
+    if (noneSelected) return
     if (!begin("save")) return
     onSavingChange(true)
     try {
@@ -224,11 +224,15 @@ export function ProviderEditorForm({
           ),
         },
       })
-      toast.add({ title: "API 服务已保存", type: "success" })
+      toast.add(
+        saved.modelSync === "failed"
+          ? { title: "API 服务已保存，模型同步失败", type: "warning" }
+          : { title: "API 服务已保存", type: "success" }
+      )
       onSaved(saved)
     } catch (reason) {
       toast.add({
-        title: "保存失败",
+        title: "保存 API 服务失败",
         description: errorMessage(reason),
         type: "error",
       })
@@ -252,12 +256,18 @@ export function ProviderEditorForm({
     [provider.selectedModels]
   )
   const customSet = useMemo(() => new Set(customModels), [customModels])
-  const allSelected = useMemo(
+  const selectedCount = useMemo(
     () =>
-      !selectedSet || effectiveModels.every((model) => selectedSet.has(model)),
+      selectedSet
+        ? effectiveModels.reduce(
+            (count, model) => count + Number(selectedSet.has(model)),
+            0
+          )
+        : effectiveModels.length,
     [effectiveModels, selectedSet]
   )
-  const noneSelected = effectiveModels.length > 0 && selectedSet?.size === 0
+  const allSelected = selectedCount === effectiveModels.length
+  const noneSelected = effectiveModels.length > 0 && selectedCount === 0
   const normalizedSearch = modelSearch.trim().toLowerCase()
   const filteredModels = useMemo(
     () =>
@@ -281,9 +291,10 @@ export function ProviderEditorForm({
 
   const removeModel = useCallback(
     (model: string) => {
+      if (effectiveModels.length === 1) setModelSearch("")
       onProviderChange((prev) => removeCustomModelFrom(prev, model))
     },
-    [onProviderChange]
+    [effectiveModels.length, onProviderChange]
   )
 
   const addCustomModel = () => {
@@ -293,6 +304,7 @@ export function ProviderEditorForm({
       return
     }
     setCustomModelDraft("")
+    setModelSearch("")
     // 一次合并 customModels + selectedModels，避免双 update 覆盖。
     onProviderChange((prev) => addCustomModelTo(prev, trimmed))
   }
@@ -300,7 +312,7 @@ export function ProviderEditorForm({
   return (
     <>
       <DialogBody>
-        <FieldGroup>
+        <FieldGroup className="grid grid-cols-2 gap-3 max-[430px]:grid-cols-1">
           <Field data-disabled={saving}>
             <FieldLabel htmlFor="provider-name">名称</FieldLabel>
             <Input
@@ -311,6 +323,30 @@ export function ProviderEditorForm({
             />
           </Field>
           <Field data-disabled={saving}>
+            <FieldLabel htmlFor="provider-api-type">接口类型</FieldLabel>
+            <Select
+              items={[
+                { label: "Responses API", value: "responses" },
+                { label: "Chat Completions", value: "chat" },
+              ]}
+              value={provider.apiType}
+              disabled={saving}
+              onValueChange={(value) =>
+                value && patch({ apiType: value as Provider["apiType"] })
+              }
+            >
+              <SelectTrigger id="provider-api-type" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="responses">Responses API</SelectItem>
+                  <SelectItem value="chat">Chat Completions</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field className="col-span-full" data-disabled={saving}>
             <FieldLabel htmlFor="provider-url">Base URL</FieldLabel>
             <Input
               id="provider-url"
@@ -350,30 +386,6 @@ export function ProviderEditorForm({
               onChange={(event) => patch({ apiKey: event.target.value })}
             />
           </Field>
-          <Field data-disabled={saving}>
-            <FieldLabel htmlFor="provider-api-type">接口类型</FieldLabel>
-            <Select
-              items={[
-                { label: "Responses API", value: "responses" },
-                { label: "Chat Completions", value: "chat" },
-              ]}
-              value={provider.apiType}
-              disabled={saving}
-              onValueChange={(value) =>
-                value && patch({ apiType: value as Provider["apiType"] })
-              }
-            >
-              <SelectTrigger id="provider-api-type" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectItem value="responses">Responses API</SelectItem>
-                  <SelectItem value="chat">Chat Completions</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          </Field>
           <Field
             data-disabled={saving}
             data-invalid={
@@ -381,13 +393,19 @@ export function ProviderEditorForm({
             }
           >
             <FieldLabel htmlFor="provider-context-window-override">
-              自定义上下文窗口（token，可选）
+              上下文窗口（token，可选）
             </FieldLabel>
             <Input
               id="provider-context-window-override"
+              ref={contextInput}
+              aria-describedby={
+                !isValidContextWindowOverride(contextWindowOverrideDraft)
+                  ? "context-window-error"
+                  : undefined
+              }
               type="text"
               inputMode="numeric"
-              placeholder="留空以自动匹配"
+              placeholder="自动匹配"
               value={contextWindowOverrideDraft}
               disabled={saving}
               aria-invalid={
@@ -398,25 +416,32 @@ export function ProviderEditorForm({
               }
             />
             {!isValidContextWindowOverride(contextWindowOverrideDraft) && (
-              <FieldError>请输入大于 0 的整数 token。</FieldError>
+              <FieldError id="context-window-error">
+                请输入大于 0 的整数 token。
+              </FieldError>
             )}
           </Field>
-          <FieldSet>
+          <FieldSet className="col-span-full min-w-0">
             <FieldLegend variant="label">写入 Codex 的模型</FieldLegend>
             <FieldGroup className="gap-2">
-              <Field data-disabled={saving}>
-                <FieldLabel htmlFor="provider-model-search" className="sr-only">
-                  搜索模型
-                </FieldLabel>
-                <Input
-                  id="provider-model-search"
-                  type="search"
-                  placeholder="搜索模型…"
-                  value={modelSearch}
-                  disabled={saving}
-                  onChange={(event) => setModelSearch(event.target.value)}
-                />
-              </Field>
+              {effectiveModels.length > 0 && (
+                <Field data-disabled={saving}>
+                  <FieldLabel
+                    htmlFor="provider-model-search"
+                    className="sr-only"
+                  >
+                    搜索模型
+                  </FieldLabel>
+                  <Input
+                    id="provider-model-search"
+                    type="search"
+                    placeholder="搜索模型…"
+                    value={modelSearch}
+                    disabled={saving}
+                    onChange={(event) => setModelSearch(event.target.value)}
+                  />
+                </Field>
+              )}
               <Field data-disabled={saving}>
                 <FieldLabel htmlFor="provider-custom-model" className="sr-only">
                   自定义模型 ID
@@ -452,11 +477,12 @@ export function ProviderEditorForm({
                   </InputGroupAddon>
                 </InputGroup>
               </Field>
-              <div className="flex max-h-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-xl border border-border/60 p-2">
+              <div className="flex max-h-48 flex-col gap-1 overflow-y-auto overscroll-contain">
                 {effectiveModels.length > 0 && (
                   <div className="mb-1 flex items-center justify-between px-1">
                     <span className="text-xs text-muted-foreground">
-                      {effectiveModels.length} 个模型
+                      {normalizedSearch ? "全部模型已选" : "已选"}{" "}
+                      {selectedCount} / {effectiveModels.length}
                     </span>
                     <Button
                       type="button"
@@ -472,14 +498,29 @@ export function ProviderEditorForm({
                         }))
                       }
                     >
-                      {allSelected ? "取消全选" : "全选"}
+                      {normalizedSearch
+                        ? allSelected
+                          ? "取消全部模型选择"
+                          : "全选全部模型"
+                        : allSelected
+                          ? "取消全选"
+                          : "全选"}
                     </Button>
                   </div>
+                )}
+                {noneSelected && (
+                  <FieldError role="alert">至少选择一个模型</FieldError>
                 )}
                 {filteredModels.length === 0 ? (
                   <div className="px-2 py-3 text-center text-xs text-muted-foreground">
                     {effectiveModels.length === 0
-                      ? "模型尚未同步"
+                      ? !provider.id
+                        ? "尚未同步模型"
+                        : modelSync?.error
+                          ? "同步失败，请返回连接页重试"
+                          : modelSync?.empty
+                            ? "暂无可用模型"
+                            : "暂无模型"
                       : "未找到匹配的模型"}
                   </div>
                 ) : (

@@ -193,13 +193,13 @@ fn build_support_diagnostics(
         .collect::<Vec<_>>();
     let (indexed_session_count, session_database_count) = match index.load_with_database_count(home)
     {
-        Ok((sessions, database_count)) => (sessions.len(), database_count),
+        Ok((sessions, database_count)) => (Some(sessions.len()), Some(database_count)),
         Err(error) => {
             warnings.push(format!(
                 "会话索引读取失败：{}",
                 redact_home_text(&error.to_string())
             ));
-            (0, 0)
+            (None, None)
         }
     };
     let usage_database = usage_database_diagnostics(&root.join("usage.sqlite3"), &mut warnings);
@@ -368,9 +368,14 @@ pub(crate) async fn settings_get_codex_app(
     store: State<'_, Store>,
 ) -> Result<CodexAppSetting, AppError> {
     let configured = store.codex_app_setting()?;
+    let validated = configured
+        .as_deref()
+        .and_then(|path| platform::validate_codex_app_path(path).ok());
     Ok(CodexAppSetting {
-        configured: configured.clone(),
-        detected: platform::codex_app_path(configured.as_deref())
+        configured_valid: validated.is_some(),
+        configured,
+        detected: validated
+            .or_else(|| platform::codex_app_path(None))
             .map(|path| path.display().to_string()),
     })
 }

@@ -136,7 +136,7 @@
 
 ## 本地开发
 
-项目使用 Tauri 2、Rust 和 React。开发需要 Bun 1.4.2、Rust 1.85+ 和当前平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。Windows 打包还需要 WebView2 和 NSIS，macOS 需要 Xcode Command Line Tools。
+项目使用 Tauri 2、Rust 和 React。开发需要 Bun 1.4.2、Node.js 24、Rust 1.85+ 和当前平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。Windows 打包还需要 WebView2 和 NSIS，macOS 需要 Xcode Command Line Tools。
 
 ```shell
 git clone https://github.com/x1aomu2/codex-tools.git
@@ -145,11 +145,13 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-| 命令                     | 用途                                               |
-| ------------------------ | -------------------------------------------------- |
-| `bun run check`          | 执行版本、格式和静态检查，运行前后端测试并构建前端 |
-| `bun run dist:win`       | 在 Windows 上生成 x64 安装包                       |
-| `bun run dist:mac:arm64` | 在 macOS 上生成 Apple Silicon 应用和 DMG           |
+| 命令                     | 用途                                     |
+| ------------------------ | ---------------------------------------- |
+| `bun run check`          | 静态检查、前后端回归、构建和浏览器验证   |
+| `bun run dist:win`       | 在 Windows 上生成 x64 安装包             |
+| `bun run dist:mac:arm64` | 在 macOS 上生成 Apple Silicon 应用和 DMG |
+
+首次执行完整检查前，运行 `bun run browser:install` 安装无头 Chromium。分级验证、压力测试、性能预算和提交检查见[验证说明](docs/verification.md)。
 
 ## 反馈与许可证
 

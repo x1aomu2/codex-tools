@@ -1,6 +1,5 @@
 import { formatUsd } from "@/lib/format"
 import type {
-  BillingMode,
   PricingRule,
   Provider,
   SubscriptionUsageRow,
@@ -31,6 +30,24 @@ export function usagePriceCoverage({ totals, rows }: UsageOverview) {
       : "missing"
   }
   return "complete"
+}
+
+export function usageCostSummary(overview: UsageOverview) {
+  const coverage = usagePriceCoverage(overview)
+  return {
+    label:
+      coverage === "partial"
+        ? overview.subscriptionRows?.length
+          ? "部分 API 参考费用"
+          : "部分估算费用"
+        : overview.subscriptionRows?.length
+          ? "API 参考费用"
+          : "估算费用",
+    value:
+      coverage === "missing"
+        ? "未定价"
+        : formatUsd(overview.totals.estimatedCostMicrousd),
+  }
 }
 
 export function usagePrice(row: UsageRow | SubscriptionUsageRow) {
@@ -106,6 +123,14 @@ export function pricingSourceValueForRule(rule: PricingRule) {
   return ""
 }
 
+function pricingProviderLabel(provider: Provider, providers: Provider[]) {
+  const duplicate = providers.some(
+    (other) => other.id !== provider.id && other.name === provider.name
+  )
+  const label = duplicate ? `${provider.name} · ${provider.id}` : provider.name
+  return provider.enabled ? label : `${label}（已停用）`
+}
+
 export function pricingSourceOptions(
   providers: Provider[]
 ): PricingSourceOption[] {
@@ -119,7 +144,7 @@ export function pricingSourceOptions(
         kind: "provider",
         providerId: provider.id,
       }),
-      label: provider.enabled ? provider.name : `${provider.name}（已停用）`,
+      label: pricingProviderLabel(provider, providers),
     })),
   ]
 }
@@ -150,8 +175,8 @@ export function findEquivalentPricingRule(
   return rules.find(
     (rule) =>
       rule.scopeKind === candidate.scopeKind &&
-      rule.providerId === candidate.providerId &&
-      rule.accountId === candidate.accountId &&
+      (rule.providerId ?? undefined) === candidate.providerId &&
+      (rule.accountId ?? undefined) === candidate.accountId &&
       rule.modelPattern === candidate.modelPattern &&
       rule.matchKind === candidate.matchKind
   )
@@ -164,23 +189,26 @@ export function pricingSourceLabel(rule: PricingRule, providers: Provider[]) {
       (candidate) => candidate.id === rule.providerId
     )
     if (!provider) return rule.providerId || "未知第三方 API"
-    return provider.enabled ? provider.name : `${provider.name}（已停用）`
+    return pricingProviderLabel(provider, providers)
   }
   if (rule.scopeKind === "account_model") return rule.accountId || "账号"
   return rule.providerId || "第三方 API 默认规则"
 }
 
-export function pricingSummary(rule: PricingRule) {
+export function pricingSummary(rule: PricingRule, includeCachePolicy = false) {
   if (rule.billingMode === "subscription") {
     return "旧版订阅规则（将按不计价迁移）"
   }
   if (rule.billingMode === "unpriced") return "不计价"
   const price = (value?: string) => (value ? `$${value}` : "未设置")
-  return `输入 ${price(rule.inputUsdPerMillion)} · 缓存读取 ${price(rule.cachedReadUsdPerMillion)} · 缓存写入 ${price(rule.cacheWriteUsdPerMillion)} · 输出 ${price(rule.outputUsdPerMillion)} / 1M`
-}
-
-export function billingModeLabel(mode: BillingMode) {
-  if (mode === "token") return "按 Token"
-  if (mode === "unpriced") return "不计价"
-  return "旧版订阅规则"
+  const amounts = `输入 ${price(rule.inputUsdPerMillion)} · 缓存读取 ${price(rule.cachedReadUsdPerMillion)} · 缓存写入 ${price(rule.cacheWriteUsdPerMillion)} · 输出 ${price(rule.outputUsdPerMillion)} / 1M Token`
+  const fee = rule.requestFeeUsd
+    ? "每次请求 " + price(rule.requestFeeUsd)
+    : undefined
+  const policy = rule.cacheWriteIncludedInInput
+    ? "扣除缓存写入"
+    : "不扣除缓存写入"
+  return [amounts, fee, includeCachePolicy && policy]
+    .filter(Boolean)
+    .join(" · ")
 }

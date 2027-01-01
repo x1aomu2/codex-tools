@@ -1,10 +1,47 @@
-import { Component, type ErrorInfo, type ReactNode } from "react"
+import {
+  Component,
+  useEffect,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from "react"
 import { InformationCircleIcon } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { isLazyChunkLoadError } from "@/components/error-boundary-utils"
+
+export function DelayedReload() {
+  const [delayed, setDelayed] = useState(false)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDelayed(true), 10_000)
+    return () => window.clearTimeout(timer)
+  }, [])
+  if (!delayed) return null
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={() => window.location.reload()}
+    >
+      重新加载
+    </Button>
+  )
+}
+
+export function StartupFallback() {
+  return (
+    <main
+      role="status"
+      className="flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <h1 className="text-xl font-medium">正在启动 Codex Tools</h1>
+      <DelayedReload />
+    </main>
+  )
+}
 
 type ErrorBoundaryProps = {
   children: ReactNode
@@ -45,11 +82,9 @@ export class ErrorBoundary extends Component<
               : (this.props.label ?? "页面渲染出错")}
           </AlertTitle>
           <AlertDescription>
-            <p className="mb-3 break-words">
-              {chunkLoadFailed
-                ? "应用资源可能已更新，请重新加载后重试。"
-                : this.state.error.message}
-            </p>
+            {!chunkLoadFailed && (
+              <p className="mb-3 break-words">{this.state.error.message}</p>
+            )}
             <Button
               type="button"
               size="sm"

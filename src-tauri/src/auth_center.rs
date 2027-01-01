@@ -210,9 +210,7 @@ impl AuthCenter {
                         return Ok(DevicePollResult::Expired);
                     }
                     PollStatus::Failed(status) => {
-                        return Err(AppError::InvalidConfig(format!(
-                            "无法查询 OpenAI 授权状态（HTTP {status}），请稍后重试。"
-                        )));
+                        return Err(device_http_error(status, "无法查询 OpenAI 授权状态"));
                     }
                     PollStatus::Complete => {
                         let code: DevicePollResponse =
@@ -495,7 +493,12 @@ impl AuthCenter {
             .send()
             .await
             .map_err(safe_network_error)?;
-        let response = require_success(response, "OpenAI 未能完成授权")?;
+        if !response.status().is_success() {
+            return Err(device_http_error(
+                response.status().as_u16(),
+                "OpenAI 未能完成授权",
+            ));
+        }
         let response: TokenResponse = read_json_bounded(response, "授权登录结果").await?;
         complete_login_tokens(response)
     }
@@ -831,6 +834,14 @@ fn classify_poll_status(status: StatusCode) -> PollStatus {
         410 => PollStatus::Expired,
         200..=299 => PollStatus::Complete,
         value => PollStatus::Failed(value),
+    }
+}
+
+fn device_http_error(status: u16, action: &str) -> AppError {
+    if matches!(status, 408 | 425 | 429 | 500..=599) {
+        AppError::Internal(format!("{action}（HTTP {status}）。"))
+    } else {
+        AppError::InvalidConfig(format!("{action}（HTTP {status}），请重新获取授权码。"))
     }
 }
 
@@ -1184,6 +1195,16 @@ mod tests {
 
     #[test]
     fn classifies_device_poll_states() {
+        for status in [408, 429, 502] {
+            assert!(matches!(
+                device_http_error(status, "poll"),
+                AppError::Internal(_)
+            ));
+        }
+        assert!(matches!(
+            device_http_error(400, "exchange"),
+            AppError::InvalidConfig(_)
+        ));
         assert_eq!(
             classify_poll_status(StatusCode::FORBIDDEN),
             PollStatus::Pending

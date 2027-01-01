@@ -1348,9 +1348,9 @@ impl UsageLedger {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| AppError::Internal(format!("开始保存美元价格规则失败：{error}")))?;
-        let version: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) + 1 FROM pricing_rules
+        // A new active version may have arrived after the editor rendered its comparison.
+        let (version, conflicts): (i64, i64) = transaction.query_row(
+"SELECT COALESCE(MAX(version), 0) + 1, COUNT(CASE WHEN active=1 AND id<>?6 THEN 1 END) FROM pricing_rules
                  WHERE scope_kind = ?1 AND provider_id IS ?2 AND account_id IS ?3
                    AND model_pattern = ?4 AND match_kind = ?5",
                 params![
@@ -1358,18 +1358,26 @@ impl UsageLedger {
                     internal.provider_id,
                     internal.account_id,
                     internal.model_pattern,
-                    pricing_match_text(internal.match_kind),
-                ],
-                |row| row.get(0),
+pricing_match_text(internal.match_kind),
+                input.id.trim(),
+            ],
+|row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| AppError::Internal(format!("读取美元价格规则版本失败：{error}")))?;
+        let changed = || AppError::InvalidConfig("价格规则已变化，请刷新后重新确认。".into());
+        if conflicts > 0 {
+            return Err(changed());
+        }
         if !input.id.trim().is_empty() {
-            transaction
+            let retired = transaction
                 .execute(
-                    "UPDATE pricing_rules SET active = 0, updated_at_ms = ?1 WHERE id = ?2",
+                    "UPDATE pricing_rules SET active=0, updated_at_ms=?1 WHERE id=?2 AND active=1",
                     params![now, input.id.trim()],
                 )
                 .map_err(|error| AppError::Internal(format!("停用旧美元价格规则失败：{error}")))?;
+            if retired != 1 {
+                return Err(changed());
+            }
         }
         internal.id = Uuid::new_v4().to_string();
         internal.version = version;
@@ -3443,7 +3451,9 @@ fn normalize_pricing_input(
     input.cache_write_usd_per_million = microusd_to_usd(cache_write_microusd_per_million);
     input.output_usd_per_million = microusd_to_usd(output_microusd_per_million);
     input.request_fee_usd = microusd_to_usd(request_fee_microusd);
-    input.effective_from_ms = if input.effective_from_ms > 0 {
+    input.effective_from_ms = if input.effective_from_ms > 0
+        || (input.effective_from_ms == 0 && !input.id.trim().is_empty())
+    {
         input.effective_from_ms
     } else {
         now
@@ -6334,11 +6344,8 @@ mod tests {
         assert_eq!(version, super::SCHEMA_VERSION);
     }
 
-    #[test]
-    fn failed_pricing_rule_insert_does_not_deactivate_old_rule() {
-        let temp = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
-        let input = SavePricingRule {
+    fn test_price_input() -> SavePricingRule {
+        SavePricingRule {
             id: String::new(),
             version: 0,
             active: true,
@@ -6357,7 +6364,28 @@ mod tests {
             effective_from_ms: 0,
             created_at_ms: 0,
             updated_at_ms: 0,
-        };
+        }
+    }
+    #[test]
+    fn pricing_rule_rejects_stale_replacement_and_unconfirmed_overlap() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+        let input = test_price_input();
+        let saved = ledger.usage_save_pricing_rule(input.clone()).unwrap();
+        assert!(ledger.usage_save_pricing_rule(input).is_err());
+        let updated = ledger.usage_save_pricing_rule(saved.clone()).unwrap();
+        assert_eq!(updated.effective_from_ms, saved.effective_from_ms);
+        assert_eq!(updated.version, saved.version + 1);
+        assert!(ledger.usage_save_pricing_rule(saved).is_err());
+        let rules = ledger.usage_list_pricing_rules(None).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, updated.id);
+    }
+    #[test]
+    fn failed_pricing_rule_insert_does_not_deactivate_old_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(&temp.path().join("app")).unwrap();
+        let input = test_price_input();
         let saved = ledger.usage_save_pricing_rule(input.clone()).unwrap();
         let connection = ledger.open_connection().unwrap();
         connection

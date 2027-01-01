@@ -1,14 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
-import {
-  Add01Icon,
-  ArrowRight01Icon,
-  CheckmarkCircle02Icon,
-  Key01Icon,
-  Login03Icon,
-  Refresh01Icon,
-  TestTube01Icon,
-  Ticket01Icon,
-} from "@hugeicons/core-free-icons"
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
+import { ArrowRight01Icon } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Badge } from "@/components/ui/badge"
@@ -21,16 +12,9 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import {
-  Empty,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty"
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Spinner } from "@/components/ui/spinner"
-import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Progress } from "@/components/ui/progress"
 import { toast } from "@/components/ui/toast"
 import { errorMessage, formatDate, formatUsd } from "@/lib/format"
 import { useAsyncAction } from "@/hooks/use-async-action"
@@ -41,25 +25,27 @@ import type {
   Provider,
   ProviderOverview,
 } from "@/types"
-import { emptyProvider } from "./connection-utils"
 
-import {
-  AddConnectionDialog,
-  type AddConnectionMode,
-} from "./add-connection-dialog"
+import { AddConnectionDialog } from "./add-connection-dialog"
 import {
   refreshAccountLogin,
   refreshAccountQuota,
   estimateAccountQuota,
-  syncProviderModels,
+  useModelSync,
   testProviderConnection,
 } from "./connection-actions"
 import {
   accountPlanText,
-  credentialMaintenanceMessage,
+  connectionModes,
+  emptyProvider,
+  type AddConnectionMode,
+  activationFeedback,
+  activateConfirmed,
+  loginFeedback,
+  accountWorkspaceIsDeactivated,
   credentialRefreshText,
   loginVerificationText,
-  effectiveModelCount,
+  modelSummary,
   quotaStatusText,
 } from "./connection-utils"
 import { AccountRemarkDialog } from "./account-remark-dialog"
@@ -67,7 +53,12 @@ import {
   cloneProviderForEditing,
   ProviderEditorDialog,
 } from "./provider-editor-dialog"
-import { displayQuotaWindows, quotaWindowEstimate } from "./quota-estimate"
+import {
+  displayQuotaWindows,
+  estimateFeedback,
+  quotaWindowEstimate,
+} from "./quota-estimate"
+import { QuotaWindow } from "./quota-window"
 import { ResetCreditsDialog } from "./reset-credits-dialog"
 import { resetCreditCountText } from "./reset-credits"
 
@@ -94,8 +85,8 @@ export function ProvidersPage({
     (item) => item.id === resetCreditAccountId
   )
   const [authorization, setAuthorization] = useState<DeviceAuthorization>()
-  const [estimating, setEstimating] = useState(false)
   const { busy, begin, end, run } = useAsyncAction<string>()
+  const modelSync = useModelSync()
 
   const selected = useMemo(() => {
     const account = connections?.officialAccounts.find(
@@ -115,11 +106,6 @@ export function ProvidersPage({
       setAuthorization(await call("connections_login_start"))
     } catch (reason) {
       setLoginError(errorMessage(reason))
-      toast.add({
-        title: "无法获取 OpenAI 授权码",
-        description: errorMessage(reason),
-        type: "error",
-      })
     } finally {
       end("login")
     }
@@ -130,8 +116,7 @@ export function ProvidersPage({
       setLoginError(undefined)
       if (result.status === "complete") {
         toast.add({
-          title: "OpenAI 账号已保存",
-          description: "当前连接未切换；需要使用时请在账号列表中手动切换。",
+          title: result.account.active ? "登录已更新" : "账号已保存",
           type: "success",
         })
         setAuthorization(undefined)
@@ -140,9 +125,13 @@ export function ProvidersPage({
         onRefresh()
         return true
       }
-      if (result.status === "expired") {
+      if (result.status === "expired" || result.status === "failed") {
         setAuthorization(undefined)
-        setLoginError("授权码已过期，请重新获取授权码。")
+        setLoginError(
+          result.status === "failed"
+            ? result.message
+            : "授权码已过期，请重新获取授权码。"
+        )
         return true
       }
       return false
@@ -157,17 +146,9 @@ export function ProvidersPage({
       const result = await call("connections_login_poll", {
         operationId: authorization.operationId,
       })
-      if (!finishLoginPoll(result)) {
-        toast.add({
-          title: "OpenAI 尚未确认授权",
-        })
-      }
+      finishLoginPoll(result)
     } catch (reason) {
-      toast.add({
-        title: "无法检查授权结果",
-        description: errorMessage(reason),
-        type: "error",
-      })
+      setLoginError(`暂时无法核对授权，将自动重试。\n${errorMessage(reason)}`)
     } finally {
       end("poll")
     }
@@ -185,6 +166,11 @@ export function ProvidersPage({
             schedule()
             return
           }
+          if (authorization.expiresAt <= Math.floor(Date.now() / 1000)) {
+            end("poll")
+            finishLoginPoll({ status: "expired" })
+            return
+          }
           void call("connections_login_poll", {
             operationId: authorization.operationId,
           })
@@ -195,7 +181,7 @@ export function ProvidersPage({
             .catch((reason) => {
               if (cancelled) return
               setLoginError(
-                `暂时无法连接 OpenAI，本应用将自动重试：${errorMessage(reason)}`
+                `暂时无法核对授权，将自动重试。\n${errorMessage(reason)}`
               )
               schedule()
             })
@@ -241,15 +227,8 @@ export function ProvidersPage({
         setLoginError(imported.partial.message)
         return imported.partial.retryFrom
       }
-      const firstAccount = imported.accounts[0]
-      const formatLabel =
-        imported.detectedFormats.join("、") || "Cookie 登录数据"
       toast.add({
-        title:
-          imported.accounts.length > 1
-            ? `已导入 ${imported.accounts.length} 个 Cookie 账号`
-            : "Cookie 登录数据已导入",
-        description: `${formatLabel}${firstAccount ? ` · ${firstAccount.name}` : ""}`,
+        title: `已保存 ${imported.savedCount} 条登录数据`,
         type: "success",
       })
       setAuthorization(undefined)
@@ -258,18 +237,14 @@ export function ProvidersPage({
       onRefresh()
     } catch (reason) {
       setLoginError(errorMessage(reason))
-      toast.add({
-        title: "Cookie 登录数据导入失败",
-        description: errorMessage(reason),
-        type: "error",
-      })
     } finally {
       end("import")
     }
   }
 
+  // Keep the retry draft mounted when the first saved account replaces the empty state.
   const connectionEditors = (
-    <>
+    <Fragment key="connection-editors">
       <ProviderEditorDialog
         open={editorOpen}
         onOpenChange={(open) => {
@@ -277,8 +252,10 @@ export function ProvidersPage({
           if (!open) setEditor(emptyProvider())
         }}
         provider={editor}
+        modelSync={modelSync.status(editor)}
         onProviderChange={setEditor}
-        onSaved={() => {
+        onSaved={(saved) => {
+          modelSync.saved(saved)
           setEditor(emptyProvider())
           setEditorOpen(false)
           onRefresh()
@@ -316,17 +293,10 @@ export function ProvidersPage({
           importing={busy === "import"}
           error={loginError}
           onStart={() => void startLogin()}
-          onOpenPage={() =>
-            void call("connections_open_login_page").catch((reason) =>
-              toast.add({
-                title: "无法打开登录页面",
-                description: errorMessage(reason),
-                type: "error",
-              })
-            )
-          }
+          onOpenPage={() => call("connections_open_login_page")}
           onCheck={() => void checkLogin()}
-          onProviderSaved={() => {
+          onProviderSaved={(saved) => {
+            modelSync.saved(saved)
             setLoginOpen(false)
             onRefresh()
           }}
@@ -342,7 +312,7 @@ export function ProvidersPage({
         }}
         onChanged={onRefresh}
       />
-    </>
+    </Fragment>
   )
 
   if (!connections || (selectedId && !selected)) {
@@ -351,21 +321,16 @@ export function ProvidersPage({
 
   if (!selected) {
     return (
-      <div className="flex h-full min-h-0 flex-col gap-2 px-3 pt-1 pb-3">
-        <AddConnectionToolbar
-          disabled={Boolean(busy) || estimating}
-          onOpen={openAddConnection}
-        />
-        <Card size="sm" className="min-h-0 flex-1 justify-center">
-          <Empty>
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <HugeiconsIcon icon={Key01Icon} />
-              </EmptyMedia>
-              <EmptyTitle>还没有连接</EmptyTitle>
-            </EmptyHeader>
-          </Empty>
-        </Card>
+      <div className="flex min-h-full flex-col justify-center px-3">
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>还没有连接</EmptyTitle>
+          </EmptyHeader>
+          <AddConnectionToolbar
+            disabled={Boolean(busy)}
+            onOpen={openAddConnection}
+          />
+        </Empty>
         {connectionEditors}
       </div>
     )
@@ -376,24 +341,14 @@ export function ProvidersPage({
   const account = isAccount ? (item as OfficialAccountView) : undefined
   const provider = !isAccount ? (item as Provider) : undefined
   const displayName = account?.remark || item.name
-  const actionBusy = Boolean(busy) || estimating
+  const estimating = busy === "estimate"
+  const actionBusy = Boolean(busy)
   const canEstimate = Boolean(account)
 
   const estimateQuota = async () => {
-    if (!account || estimating) return
-    setEstimating(true)
+    if (!account || !begin("estimate")) return
     try {
-      const result = await estimateAccountQuota(account.id)
-      const failed = result.windows.filter((window) => !window.success)
-      toast.add({
-        title: failed.length ? "部分额度窗口未能估算" : "额度估算已更新",
-        description:
-          failed
-            .map((window) => window.reason)
-            .filter(Boolean)
-            .join("；") || undefined,
-        type: failed.length ? "error" : "success",
-      })
+      toast.add(estimateFeedback(await estimateAccountQuota(account.id)))
     } catch (reason) {
       toast.add({
         title: "额度估算失败",
@@ -401,18 +356,13 @@ export function ProvidersPage({
         type: "error",
       })
     } finally {
-      setEstimating(false)
+      end("estimate")
       onRefresh()
     }
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 px-3 pt-1 pb-3">
-      <AddConnectionToolbar
-        disabled={Boolean(busy) || estimating}
-        onOpen={openAddConnection}
-      />
-
+    <div className="flex min-h-full flex-col gap-3 px-3 pt-1 pb-3">
       <Card
         key={item.id}
         size="sm"
@@ -430,13 +380,13 @@ export function ProvidersPage({
               <CardTitle className="min-w-0 truncate" title={displayName}>
                 {displayName}
               </CardTitle>
-              {item.active && (
-                <Badge>
-                  <HugeiconsIcon icon={CheckmarkCircle02Icon} />
-                  当前连接
-                </Badge>
+              {item.active ? (
+                <Badge>当前连接</Badge>
+              ) : (
+                <span className="text-xs text-muted-foreground">
+                  非当前连接
+                </span>
               )}
-              <Badge variant="outline">API 服务</Badge>
             </div>
             <CardDescription className="truncate" title={provider?.baseUrl}>
               {provider?.baseUrl}
@@ -463,22 +413,44 @@ export function ProvidersPage({
             />
             <Detail label="最近更新" value={formatDate(item.updatedAt, true)} />
             <Detail
-              label="可用模型"
-              value={`${provider ? effectiveModelCount(provider) : 0} 个`}
+              label="写入 Codex 的模型"
+              value={modelSummary(provider!, modelSync.status(provider!))}
             />
           </CardContent>
         )}
         <CardFooter className="shrink-0 flex-wrap gap-2 py-2">
           {isAccount ? (
             <>
+              {!account!.active && (
+                <Button
+                  size="sm"
+                  disabled={
+                    actionBusy || accountWorkspaceIsDeactivated(account!)
+                  }
+                  onClick={() =>
+                    void run(
+                      "activate",
+                      () => activateConfirmed(connections, "account", item.id),
+                      {
+                        failure: "切换连接失败",
+                        feedback: activationFeedback,
+                        onSettled: onRefresh,
+                      }
+                    )
+                  }
+                >
+                  切换使用
+                </Button>
+              )}
               <Button
                 size="sm"
                 disabled={actionBusy}
                 aria-busy={busy === "quota"}
                 onClick={() =>
                   void run("quota", () => refreshAccountQuota(item.id), {
-                    success: "额度已刷新",
-                    onSuccess: onRefresh,
+                    feedback: "额度已刷新",
+                    failure: "刷新额度失败",
+                    onSettled: onRefresh,
                   })
                 }
               >
@@ -497,7 +469,7 @@ export function ProvidersPage({
               </Button>
               <Button
                 size="sm"
-                variant="outline"
+                variant="ghost"
                 disabled={actionBusy}
                 aria-busy={busy === "login-refresh"}
                 onClick={() =>
@@ -505,9 +477,9 @@ export function ProvidersPage({
                     "login-refresh",
                     () => refreshAccountLogin(item.id),
                     {
-                      success: "登录维护已完成",
-                      successDescription: credentialMaintenanceMessage,
-                      onSuccess: onRefresh,
+                      feedback: loginFeedback,
+                      failure: "刷新登录失败",
+                      onSettled: onRefresh,
                     }
                   )
                 }
@@ -519,7 +491,8 @@ export function ProvidersPage({
               </Button>
               <Button
                 size="sm"
-                variant="outline"
+                className="ml-auto"
+                variant="ghost"
                 disabled={actionBusy}
                 onClick={() => setRemarkAccount(account)}
               >
@@ -529,48 +502,41 @@ export function ProvidersPage({
           ) : (
             <>
               <Button
+                size="sm"
                 disabled={actionBusy}
                 aria-busy={busy === "test"}
                 onClick={() =>
                   void run("test", () => testProviderConnection(item.id), {
-                    success: "连接测试通过",
+                    feedback: "模型列表接口可访问",
+                    failure: "连接测试失败",
                     onSuccess: onRefresh,
                   })
                 }
               >
-                {busy === "test" ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <HugeiconsIcon
-                    icon={TestTube01Icon}
-                    data-icon="inline-start"
-                  />
-                )}
+                {busy === "test" && <Spinner data-icon="inline-start" />}
                 测试连接
               </Button>
               <Button
+                size="sm"
                 variant="outline"
                 disabled={actionBusy}
                 aria-busy={busy === "models"}
                 onClick={() =>
-                  void run("models", () => syncProviderModels(item.id), {
-                    success: "模型已同步",
-                    onSuccess: onRefresh,
+                  void run("models", () => modelSync.sync(provider!), {
+                    failure: "同步模型失败",
+                    onSettled: onRefresh,
                   })
                 }
               >
-                {busy === "models" ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <HugeiconsIcon
-                    icon={Refresh01Icon}
-                    data-icon="inline-start"
-                  />
-                )}
-                同步模型
+                {busy === "models" && <Spinner data-icon="inline-start" />}
+                {modelSync.status(provider!)?.error
+                  ? "重试同步模型"
+                  : "同步模型"}
               </Button>
               <Button
-                variant="outline"
+                size="sm"
+                className="ml-auto"
+                variant="ghost"
                 disabled={actionBusy}
                 onClick={() => {
                   if (!provider) return
@@ -584,7 +550,7 @@ export function ProvidersPage({
           )}
         </CardFooter>
       </Card>
-
+      <AddConnectionToolbar disabled={actionBusy} onOpen={openAddConnection} />
       {connectionEditors}
     </div>
   )
@@ -597,16 +563,6 @@ function ProvidersLoading() {
       aria-label="正在读取账号与服务"
       aria-busy="true"
     >
-      <Card size="sm" className="shrink-0">
-        <CardContent className="flex items-center gap-3">
-          <div className="flex flex-1 flex-col gap-2">
-            <Skeleton className="h-4 w-24" />
-            <Skeleton className="h-3 w-52" />
-          </div>
-          <Skeleton className="h-8 w-24" />
-          <Skeleton className="h-8 w-28" />
-        </CardContent>
-      </Card>
       <Card size="sm" className="shrink-0">
         <CardHeader className="border-b">
           <Skeleton className="h-5 w-36" />
@@ -652,8 +608,6 @@ function ProvidersLoading() {
   )
 }
 
-type StatusBadgeVariant = "default" | "secondary" | "destructive" | "outline"
-
 function AccountCardHeader({
   account,
   displayName,
@@ -665,9 +619,11 @@ function AccountCardHeader({
 }) {
   const loginStatus = loginVerificationText(account)
   const maintenanceStatus = credentialRefreshText(account)
-  const shortLoginStatus = shortLoginStatusText(account)
-  const shortMaintenanceStatus = shortMaintenanceStatusText(account)
   const planText = accountPlanText(account)
+  const showEmail = account.email && account.email.trim() !== displayName.trim()
+  const needsLogin =
+    account.credentialRefresh.verification === "invalid" &&
+    account.credentialRefresh.status === "reauthentication_required"
 
   return (
     <CardHeader className="grid-cols-[minmax(0,1fr)_auto] gap-3 border-b has-data-[slot=card-description]:grid-rows-1">
@@ -676,75 +632,75 @@ function AccountCardHeader({
           <CardTitle className="min-w-0 truncate" title={displayName}>
             {displayName}
           </CardTitle>
-          {account.active && (
-            <Badge>
-              <HugeiconsIcon icon={CheckmarkCircle02Icon} />
-              当前连接
-            </Badge>
+          {planText && (
+            <span
+              className="max-w-32 shrink-0 truncate text-xs text-muted-foreground"
+              title={planText}
+            >
+              {planText}
+            </span>
           )}
-          <Badge variant="secondary" className="max-w-24" title={planText}>
-            <span className="truncate">{planText}</span>
-          </Badge>
+          {account.active ? (
+            <Badge>当前连接</Badge>
+          ) : (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              非当前连接
+            </span>
+          )}
         </div>
         <CardDescription className="flex min-w-0 items-center gap-2 text-xs">
-          <span
-            className="min-w-0 truncate"
-            title={account.email || "未提供邮箱"}
-          >
-            {account.email || "未提供邮箱"}
-          </span>
-          <span aria-hidden="true">·</span>
+          {showEmail && (
+            <>
+              <span className="min-w-0 truncate" title={account.email}>
+                {account.email}
+              </span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
           <span className="shrink-0">
             {account.source === "proxy_import"
               ? "Cookie 登录数据"
               : "OpenAI 官方授权"}
           </span>
         </CardDescription>
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <Badge
-            variant={loginVerificationVariant(account)}
-            className="h-auto max-w-full justify-start px-1.5 py-0.5 text-left leading-tight break-words whitespace-normal"
-            aria-label={`登录状态：${loginStatus}`}
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <span
+            className={
+              ["invalid", "workspace_or_permission", "check_failed"].includes(
+                account.credentialRefresh.verification ?? ""
+              )
+                ? "font-medium text-destructive"
+                : undefined
+            }
           >
-            <span>{shortLoginStatus}</span>
-          </Badge>
-          <Badge
-            variant={credentialRefreshVariant(account)}
-            className="h-auto max-w-full justify-start px-1.5 py-0.5 text-left leading-tight break-words whitespace-normal"
-            aria-label={`自动维护：${maintenanceStatus}`}
-          >
-            <span>{shortMaintenanceStatus}</span>
-          </Badge>
+            {loginStatus}
+          </span>
+          {!needsLogin && (
+            <span
+              className={
+                ["reauthentication_required", "not_refreshable"].includes(
+                  account.credentialRefresh.status
+                )
+                  ? "font-medium text-destructive"
+                  : undefined
+              }
+            >
+              {maintenanceStatus}
+            </span>
+          )}
         </div>
       </div>
       <Button
         type="button"
         variant="outline"
-        className="h-auto min-w-32 justify-between gap-3 rounded-xl px-3 py-2 text-left"
+        size="sm"
+        className="self-center"
         onClick={onOpenResetCredits}
         aria-label={`${resetCreditCountText(account)}，打开重置卡列表`}
         aria-haspopup="dialog"
       >
-        <span className="flex flex-col gap-1.5">
-          <span className="flex items-center gap-1.5 text-sm">
-            <HugeiconsIcon icon={Ticket01Icon} aria-hidden="true" />
-            重置卡
-          </span>
-          <span className="flex items-baseline gap-1">
-            <span className="text-2xl leading-none font-semibold tabular-nums">
-              {account.quota.resetCredits?.availableCount ?? "—"}
-            </span>
-            <span className="text-xs font-normal text-muted-foreground">
-              {account.quota.resetCredits?.availableCount == null
-                ? "待查询"
-                : "张"}
-            </span>
-          </span>
-        </span>
-        <span className="flex items-center gap-1 self-end text-xs text-muted-foreground">
-          查看
-          <HugeiconsIcon icon={ArrowRight01Icon} aria-hidden="true" />
-        </span>
+        {resetCreditCountText(account)}
+        <HugeiconsIcon icon={ArrowRight01Icon} data-icon="inline-end" />
       </Button>
     </CardHeader>
   )
@@ -753,73 +709,71 @@ function AccountCardHeader({
 function AccountDetailContent({ account }: { account: OfficialAccountView }) {
   const quotaWindows = displayQuotaWindows(account.quota)
   const quotaStatus = quotaStatusText(account)
+  const sameLoginError =
+    account.quota.status === "unauthorized" &&
+    !accountWorkspaceIsDeactivated(account) &&
+    (account.credentialRefresh.verification === "invalid" ||
+      account.credentialRefresh.status === "reauthentication_required")
+  const estimates = quotaWindows.map((quota) =>
+    quotaWindowEstimate(account.quota.estimates ?? [], quota)
+  )
 
   return (
-    <CardContent className="flex flex-col gap-1.5">
-      <section className="flex flex-col gap-1">
-        <div className="text-xs font-medium text-muted-foreground">额度</div>
-        {quotaWindows.length ? (
-          <div className="flex flex-col gap-1.5">
-            <div
-              className={
-                quotaWindows.length > 1
-                  ? "grid grid-cols-2 gap-2"
-                  : "grid gap-2"
-              }
-            >
-              {quotaWindows.map((quota) => {
-                const estimate = quotaWindowEstimate(
-                  account.quota.estimates ?? [],
-                  quota
-                )
-                return (
-                  <div
-                    key={`${quota.windowSeconds}-${quota.resetAt}`}
-                    className="flex min-w-0 flex-col gap-1.5"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-medium">
-                      <Badge variant="outline">{quota.label}</Badge>
-                      <span className="text-muted-foreground tabular-nums">
-                        {quota.remainingPercent.toFixed(1)}% 可用
-                      </span>
-                    </div>
-                    <Progress
-                      value={quota.remainingPercent}
-                      className="gap-0 [&_[data-slot=progress-track]]:h-1"
-                      aria-label={`${quota.label} Token 可用额度`}
+    <CardContent className="flex flex-col gap-3">
+      {!sameLoginError && (
+        <section aria-label="额度" className="py-1">
+          {quotaWindows.length ? (
+            <div className="flex flex-col gap-1.5">
+              <div
+                className={
+                  quotaWindows.length > 1
+                    ? "grid grid-cols-2 gap-6"
+                    : "grid gap-2"
+                }
+              >
+                {quotaWindows.map((quota, index) => {
+                  const estimate = estimates[index]
+                  return (
+                    <QuotaWindow
+                      key={`${quota.windowSeconds}-${quota.resetAt ?? "missing"}`}
+                      quota={quota}
+                      estimate={
+                        estimate
+                          ? `整周期估算 ${formatUsd(estimate.estimatedTotalMicrousd)}`
+                          : "尚未估算"
+                      }
                     />
-                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs break-words text-muted-foreground">
-                      <span>{formatDate(quota.resetAt, true)} 重置</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {estimate
-                          ? `估算 ${formatUsd(estimate.estimatedTotalMicrousd)}`
-                          : "尚未估算"}
-                      </span>
-                    </div>
-                  </div>
-                )
-              })}
+                  )
+                })}
+              </div>
+              {estimates.some(Boolean) && (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  本机估算，非官方账单。
+                </p>
+              )}
             </div>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              本机估算，非官方账单。
-            </p>
-          </div>
-        ) : (
-          <Badge
-            variant={quotaBadgeVariant(account)}
-            className="h-auto max-w-full justify-start py-1 text-left leading-tight break-words whitespace-normal"
-          >
-            <span className="line-clamp-2" title={quotaStatus}>
-              {quotaStatus}
-            </span>
-          </Badge>
-        )}
-      </section>
+          ) : (
+            <div className="flex flex-col gap-1 text-sm">
+              {!quotaStatus.includes("额度") && (
+                <span className="text-xs text-muted-foreground">额度</span>
+              )}
+              <span
+                className={
+                  ["unauthorized", "error"].includes(account.quota.status)
+                    ? "break-words text-destructive"
+                    : "break-words"
+                }
+              >
+                {quotaStatus}
+              </span>
+            </div>
+          )}
+        </section>
+      )}
 
-      <Separator />
-      <section>
-        <div className="grid min-w-0 grid-cols-3 gap-2">
+      <details className="border-t pt-2 text-xs text-muted-foreground">
+        <summary className="w-fit cursor-pointer">维护记录</summary>
+        <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
           <MaintenanceRecord
             label="上次刷新"
             value={formatDate(account.credentialRefresh.lastRefreshAt, true)}
@@ -833,102 +787,17 @@ function AccountDetailContent({ account }: { account: OfficialAccountView }) {
             value={formatDate(account.updatedAt, true)}
           />
         </div>
-      </section>
+      </details>
     </CardContent>
   )
 }
 
 function MaintenanceRecord({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex min-w-0 flex-col gap-0.5">
-      <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
-      <span
-        className="max-w-full truncate text-xs font-medium tabular-nums"
-        title={value}
-      >
-        {value}
-      </span>
-    </div>
+    <span>
+      {label} {value}
+    </span>
   )
-}
-
-function shortLoginStatusText(account: OfficialAccountView) {
-  switch (account.credentialRefresh.verification) {
-    case "valid":
-      return "登录有效"
-    case "invalid":
-      return "登录失效"
-    case "workspace_or_permission":
-      return "权限受限"
-    case "check_failed":
-      return "检查失败"
-    default:
-      return "未验证"
-  }
-}
-
-function shortMaintenanceStatusText(account: OfficialAccountView) {
-  switch (account.credentialRefresh.status) {
-    case "healthy":
-      return "维护正常"
-    case "managed_by_codex":
-      return "Codex 维护"
-    case "waiting_retry":
-      return "等待重试"
-    case "reauthentication_required":
-      return "需重新登录"
-    case "not_refreshable":
-      return "无法自动维护"
-    default:
-      return "等待维护"
-  }
-}
-
-function loginVerificationVariant(
-  account: OfficialAccountView
-): StatusBadgeVariant {
-  switch (account.credentialRefresh.verification) {
-    case "valid":
-      return "default"
-    case "invalid":
-    case "workspace_or_permission":
-    case "check_failed":
-      return "destructive"
-    default:
-      return "outline"
-  }
-}
-
-function credentialRefreshVariant(
-  account: OfficialAccountView
-): StatusBadgeVariant {
-  switch (account.credentialRefresh.status) {
-    case "healthy":
-    case "managed_by_codex":
-      return "secondary"
-    case "waiting_retry":
-    case "unknown":
-      return "outline"
-    case "reauthentication_required":
-    case "not_refreshable":
-      return "destructive"
-    default:
-      return "outline"
-  }
-}
-
-function quotaBadgeVariant(account: OfficialAccountView): StatusBadgeVariant {
-  switch (account.quota.status) {
-    case "unauthorized":
-    case "error":
-      return "destructive"
-    case "never":
-    case "rate_limited":
-    case "unsupported":
-    case "success":
-    default:
-      return "outline"
-  }
 }
 
 function Detail({ label, value }: { label: string; value: string }) {
@@ -950,32 +819,24 @@ function AddConnectionToolbar({
   onOpen: (mode: AddConnectionMode) => void
 }) {
   return (
-    <Card size="sm" className="shrink-0 py-2">
-      <CardContent className="flex items-center gap-3 px-3">
-        <CardTitle className="shrink-0 text-sm">添加连接</CardTitle>
-        <div className="grid min-w-0 flex-1 grid-cols-3 gap-2">
-          {(
-            [
-              ["browser", "OpenAI 授权", Login03Icon],
-              ["cookie", "导入 Cookie", Key01Icon],
-              ["api", "添加 API 服务", Add01Icon],
-            ] as const
-          ).map(([mode, label, icon]) => (
-            <Button
-              key={mode}
-              type="button"
-              size="sm"
-              variant="outline"
-              className="min-w-0 px-2 text-xs"
-              disabled={disabled}
-              onClick={() => onOpen(mode)}
-            >
-              <HugeiconsIcon icon={icon} data-icon="inline-start" />
-              {label}
-            </Button>
-          ))}
-        </div>
-      </CardContent>
-    </Card>
+    <div
+      role="group"
+      aria-label="添加连接"
+      className="flex flex-wrap items-center gap-1"
+    >
+      {connectionModes.map(({ value: mode, label }) => (
+        <Button
+          key={mode}
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="text-muted-foreground hover:text-foreground"
+          disabled={disabled}
+          onClick={() => onOpen(mode)}
+        >
+          {label}
+        </Button>
+      ))}
+    </div>
   )
 }

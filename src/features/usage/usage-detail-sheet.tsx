@@ -1,11 +1,5 @@
 import { useMemo, useState } from "react"
-import {
-  Item,
-  ItemActions,
-  ItemContent,
-  ItemGroup,
-  ItemTitle,
-} from "@/components/ui/item"
+import { Item, ItemGroup } from "@/components/ui/item"
 import {
   Progress,
   ProgressLabel,
@@ -73,6 +67,9 @@ export function OutputSpeeds({
             <span className="font-medium whitespace-nowrap text-foreground">
               {rateLabel(entry)}
             </span>
+            {entry.tier !== "unknown" &&
+              entry.confirmed < entry.samples &&
+              (entry.confirmed === 0 ? " · 按设置" : " · 部分按设置")}
           </span>
         ))}
       </div>
@@ -116,7 +113,7 @@ function tierSource(row: SubscriptionUsageRow) {
   const actual = speedLabel(row.actualTier)
   return requested && requested !== actual
     ? `设置 ${requested}，实际 ${actual}`
-    : "已确认"
+    : "档位已确认"
 }
 
 function SpeedBreakdown({
@@ -132,12 +129,12 @@ function SpeedBreakdown({
         <span>官方账号用量</span>
         <span>API 参考价</span>
       </div>
-      <ItemGroup>
+      <ItemGroup className="gap-0! divide-y">
         {rows.map((row) => (
           <Item
             key={row.key}
             size="xs"
-            variant="outline"
+            variant="row"
             className="flex-col flex-nowrap items-stretch gap-1"
           >
             <div className="flex flex-wrap items-center justify-between gap-1 font-medium">
@@ -241,25 +238,23 @@ export function UsageDetail({
               <SpeedBreakdown rows={speeds} groupBy={groupBy} />
             </>
           )}
-          <Progress
-            value={hitRate ?? 0}
-            className="rounded-2xl bg-muted/40 p-3"
-          >
+          <Progress value={hitRate ?? 0}>
             <ProgressLabel>缓存命中率</ProgressLabel>
             <ProgressValue>{() => formatPercent(hitRate)}</ProgressValue>
           </Progress>
-          <ItemGroup>
+          <dl className="mt-1 divide-y text-sm">
             {details.map(([label, value]) => (
-              <Item key={label} size="xs" variant="muted">
-                <ItemContent>
-                  <ItemTitle>{label}</ItemTitle>
-                </ItemContent>
-                <ItemActions className="font-medium tabular-nums">
+              <div
+                key={label}
+                className="flex items-baseline justify-between gap-3 py-1.5"
+              >
+                <dt className="text-muted-foreground">{label}</dt>
+                <dd className="font-medium tabular-nums">
                   {formatInteger(value)}
-                </ItemActions>
-              </Item>
+                </dd>
+              </div>
             ))}
-          </ItemGroup>
+          </dl>
         </SheetBody>
       </SheetContent>
     </Sheet>

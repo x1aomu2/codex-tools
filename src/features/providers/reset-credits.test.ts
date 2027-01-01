@@ -45,7 +45,7 @@ it("仅在后端确认未提交时允许用户重试", () => {
   })
   expect(resetCreditFailure(failure("unknown"))).toEqual({
     unknown: true,
-    message: "网络中断 结果可能未知，未自动重试。",
+    message: "使用结果待确认，请勿重复提交。网络中断",
   })
   expect(resetCreditFailure(new Error("IPC disconnected")).unknown).toBe(true)
 })

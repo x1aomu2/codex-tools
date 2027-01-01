@@ -9,12 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import {
-  Field,
-  FieldDescription,
-  FieldGroup,
-  FieldLabel,
-} from "@/components/ui/field"
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
@@ -55,7 +50,7 @@ export function AccountRemarkDialog({
       onOpenChange(false)
     } catch (reason) {
       toast.add({
-        title: "保存失败",
+        title: "保存账号备注失败",
         description: errorMessage(reason),
         type: "error",
       })
@@ -74,17 +69,23 @@ export function AccountRemarkDialog({
         <DialogBody>
           <FieldGroup>
             <Field data-disabled={saving}>
-              <FieldLabel htmlFor="account-remark">账号备注</FieldLabel>
+              <FieldLabel htmlFor="account-remark" className="break-all">
+                {account?.name || "备注"}
+              </FieldLabel>
               <Input
                 id="account-remark"
                 autoFocus
                 disabled={saving}
                 maxLength={200}
-                placeholder={account?.name || "例如：工作账号"}
+                placeholder="例如：工作账号"
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
               />
-              <FieldDescription>留空可恢复显示账号原名称。</FieldDescription>
+              {account?.remark && !draft.trim() && (
+                <span role="status" className="text-sm break-all">
+                  将显示为“{account.name}”
+                </span>
+              )}
             </Field>
           </FieldGroup>
         </DialogBody>

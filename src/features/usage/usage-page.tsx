@@ -1,22 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Add01Icon,
-  Database02Icon,
   Delete02Icon,
   Edit02Icon,
   InformationCircleIcon,
   Refresh01Icon,
 } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts"
 
-import {
-  Alert,
-  AlertAction,
-  AlertDescription,
-  AlertTitle,
-} from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,19 +28,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import {
-  ChartContainer,
-  ChartLegend,
-  ChartLegendContent,
-  ChartTooltip,
-  ChartTooltipContent,
-} from "@/components/ui/chart"
-import {
-  Empty,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty"
+import { Metric, UsageTrend } from "./usage-trend"
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import {
   Item,
   ItemActions,
@@ -69,14 +50,8 @@ import {
   formatPercent,
   formatRange,
   formatTokens,
-  formatUsd,
   isSingleDay,
 } from "@/lib/format"
-import {
-  tokenTickFormatter,
-  trendPointsToSeries,
-  usageChartConfig,
-} from "@/lib/chart"
 import { useAsync } from "@/hooks/use-async"
 import { useToday } from "@/hooks/use-today"
 import { call } from "@/lib/ipc"
@@ -93,26 +68,29 @@ import type {
 import { periodRange, type UsagePeriod } from "./period"
 import { PricingEditor } from "./pricing-editor-dialog"
 import {
-  billingModeLabel,
   pricingSourceLabel,
   pricingSummary,
   usagePrice,
-  usagePriceCoverage,
+  usageCostSummary,
 } from "./pricing"
 import { OutputSpeeds, UsageDetail } from "./usage-detail-sheet"
 
-let automaticOfficialPricingSync: Promise<OfficialPricingCatalog> | undefined
+type PricingSync = {
+  request: Promise<OfficialPricingCatalog>
+  subscribers: Set<() => boolean>
+}
+let officialPricingSync: PricingSync | undefined
 
-function refreshOfficialPricingOnce() {
-  if (!automaticOfficialPricingSync) {
-    const shared = call("usage_refresh_official_pricing").finally(() => {
-      if (automaticOfficialPricingSync === shared) {
-        automaticOfficialPricingSync = undefined
-      }
+function refreshOfficialPricingOnce(cancelled: () => boolean) {
+  if (!officialPricingSync) {
+    const request = call("usage_refresh_official_pricing").finally(() => {
+      if (officialPricingSync?.request === request)
+        officialPricingSync = undefined
     })
-    automaticOfficialPricingSync = shared
+    officialPricingSync = { request, subscribers: new Set() }
   }
-  return automaticOfficialPricingSync
+  officialPricingSync.subscribers.add(cancelled)
+  return officialPricingSync
 }
 
 function officialPricingCatalogChanged(
@@ -154,6 +132,15 @@ export function UsagePage({
   const [officialCatalog, setOfficialCatalog] =
     useState<OfficialPricingCatalog>()
   const [officialPricingError, setOfficialPricingError] = useState<string>()
+  const [staleOverview, setStaleOverview] = useState<{
+    query: UsageQuery
+    title: string
+    message: string
+  }>()
+  const [scanFailure, setScanFailure] = useState<{
+    query: UsageQuery
+    message: string
+  }>()
   const [syncing, setSyncing] = useState(true)
   const [overviewRequestGate] = useState(createRequestGate)
   const mounted = useRef(true)
@@ -190,7 +177,10 @@ export function UsagePage({
     clear: clearOverview,
   } = useAsync(
     fetchOverview,
-    { requestGate: overviewRequestGate },
+    {
+      requestGate: overviewRequestGate,
+      onSuccess: () => setStaleOverview(undefined),
+    },
     refreshRevision
   )
   const subscriptions = overview?.subscriptionRows
@@ -205,132 +195,157 @@ export function UsagePage({
       ? selection.row
       : undefined
 
-  const fetchRules = useCallback(() => call("usage_list_pricing_rules", {}), [])
+  // A refresh started before a successful delete may still contain the retired ID.
+  const retiredRules = useRef(new Set<string>())
+  const fetchRules = useCallback(async () => {
+    const rows = await call("usage_list_pricing_rules", {})
+    return rows.filter((row) => !retiredRules.current.has(row.id))
+  }, [])
   const {
     data: rules,
     error: rulesError,
     mutate: setRules,
+    pending: rulesPending,
   } = useAsync(fetchRules, undefined, refreshRevision)
+  const rulesUnavailable = rulesPending || Boolean(rulesError) || !rules
 
+  // A pricing refresh and a rule mutation can finish together. Keep one
+  // reader per active query and repeat it once for any intervening changes.
+  const reloadJob = useRef<
+    | {
+        query: UsageQuery
+        again: boolean
+        promise: Promise<void>
+      }
+    | undefined
+  >(undefined)
   const reloadOverview = useCallback(
-    async (requestedQuery: UsageQuery) => {
-      while (mounted.current && activeQuery.current === requestedQuery) {
-        const request = overviewRequestGate.begin("background")
-        if (!overviewRequestGate.isCurrent(request)) {
-          await overviewRequestGate.waitForChange()
-          continue
-        }
+    (requestedQuery: UsageQuery) => {
+      if (!mounted.current || activeQuery.current !== requestedQuery)
+        return Promise.resolve()
+      const pending = reloadJob.current
+      if (pending?.query === requestedQuery) {
+        pending.again = true
+        return pending.promise
+      }
+      const job = {
+        query: requestedQuery,
+        again: false,
+        promise: Promise.resolve().then(read),
+      }
+      reloadJob.current = job
+      return job.promise
 
+      async function read() {
         try {
-          const next = await call("usage_get_overview", {
-            query: requestedQuery,
-          })
-          if (
-            mounted.current &&
-            overviewRequestGate.isCurrent(request) &&
-            activeQuery.current === requestedQuery
-          ) {
-            setSelection(undefined)
-            setOverview(next)
-            return
+          while (mounted.current && activeQuery.current === requestedQuery) {
+            const request = overviewRequestGate.begin("background")
+            if (!overviewRequestGate.isCurrent(request)) {
+              await overviewRequestGate.waitForChange()
+              continue
+            }
+            job.again = false
+            try {
+              const next = await call("usage_get_overview", {
+                query: requestedQuery,
+              })
+              if (
+                !job.again &&
+                mounted.current &&
+                overviewRequestGate.isCurrent(request) &&
+                activeQuery.current === requestedQuery
+              ) {
+                setSelection(undefined)
+                setOverview(next)
+                setStaleOverview(undefined)
+                return
+              }
+            } catch (reason) {
+              if (!job.again && overviewRequestGate.isCurrent(request))
+                throw reason
+            } finally {
+              overviewRequestGate.finish(request)
+            }
           }
-        } catch (reason) {
-          if (overviewRequestGate.isCurrent(request)) throw reason
         } finally {
-          overviewRequestGate.finish(request)
+          if (reloadJob.current === job) reloadJob.current = undefined
         }
       }
     },
     [overviewRequestGate, setOverview]
   )
 
-  const syncOfficialPricing = useCallback(async () => {
-    setSyncing(true)
-    setOfficialPricingError(undefined)
-    try {
-      const catalog = await refreshOfficialPricingOnce()
-      if (!mounted.current) return undefined
-      setOfficialCatalog(catalog)
-      setOfficialPricingError(catalog.apiRefreshError ?? undefined)
-      if (catalog.apiRefreshError) {
-        toast.add({
-          title: "官方 API 价格同步失败",
-          description: catalog.apiRefreshError,
-          type: "error",
-        })
-      } else {
-        toast.add({
-          title: hasSubscriptions ? "官方 API 价格已同步" : "官方价格已同步",
-          type: "success",
-        })
-      }
-      if (officialPricingCatalogChanged(officialCatalog, catalog)) {
-        try {
-          await reloadOverview(activeQuery.current)
-        } catch (reason) {
-          if (!mounted.current) return catalog
+  const syncOfficialPricing = useCallback(
+    async (
+      previous?: OfficialPricingCatalog,
+      backgroundCancelled?: () => boolean
+    ) => {
+      const cancelled = () => backgroundCancelled?.() ?? !mounted.current
+      let sync: PricingSync | undefined
+      function reportError(message: string) {
+        if (!cancelled()) setOfficialPricingError(message)
+        // A remounted page may have taken over the same pending request.
+        else if (
+          !backgroundCancelled &&
+          !Array.from(sync?.subscribers ?? []).some((gone) => !gone())
+        )
           toast.add({
-            title: "无法更新费用概览",
-            description: errorMessage(reason),
+            title: "官方价格同步失败",
+            description: message,
             type: "error",
           })
-        }
       }
-      return catalog
-    } catch (reason) {
-      if (!mounted.current) return undefined
-      const message = errorMessage(reason)
-      setOfficialPricingError(message)
-      toast.add({
-        title: "官方价格同步失败",
-        description: message,
-        type: "error",
-      })
-      return undefined
-    } finally {
-      if (mounted.current) setSyncing(false)
-    }
-  }, [hasSubscriptions, officialCatalog, reloadOverview])
-
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      let cachedCatalog: OfficialPricingCatalog | undefined
       try {
-        const cached = await call("usage_get_official_pricing")
-        if (!cancelled) {
-          setOfficialCatalog(cached)
+        sync = refreshOfficialPricingOnce(cancelled)
+        const catalog = await sync.request
+        if (cancelled()) {
+          if (catalog.apiRefreshError) reportError(catalog.apiRefreshError)
+          return
         }
-        cachedCatalog = cached
-      } catch {
-        // The network refresh below can still recover when no cache is present.
-      }
-
-      if (cancelled) return
-      try {
-        const catalog = await refreshOfficialPricingOnce()
-        if (cancelled) return
-        setOfficialCatalog(catalog)
+        setOfficialCatalog(
+          catalog.apiRefreshError && previous?.fetchedAtMs ? previous : catalog
+        )
         setOfficialPricingError(catalog.apiRefreshError ?? undefined)
-        if (officialPricingCatalogChanged(cachedCatalog, catalog)) {
+        if (officialPricingCatalogChanged(previous, catalog)) {
+          const requested = activeQuery.current
           try {
-            await reloadOverview(activeQuery.current)
-          } catch {
-            // The catalog is still valid; the normal overview request can recover.
+            await reloadOverview(requested)
+          } catch (reason) {
+            if (!cancelled() && requested === activeQuery.current)
+              setStaleOverview({
+                query: requested,
+                title: "费用概览刷新失败，费用可能未更新",
+                message: errorMessage(reason),
+              })
           }
         }
       } catch (reason) {
-        if (!cancelled) setOfficialPricingError(errorMessage(reason))
+        reportError(errorMessage(reason))
       } finally {
-        if (!cancelled) setSyncing(false)
+        if (!cancelled()) setSyncing(false)
       }
+    },
+    [reloadOverview]
+  )
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      let cached: OfficialPricingCatalog | undefined
+      try {
+        cached = await call("usage_get_official_pricing")
+      } catch {
+        /* Recover with the network refresh. */
+      }
+      if (cancelled) return
+      if (cached) setOfficialCatalog(cached)
+      await syncOfficialPricing(cached, () => cancelled)
     })()
     return () => {
       cancelled = true
     }
-  }, [reloadOverview])
-
+  }, [syncOfficialPricing])
   const refreshUsage = async () => {
+    if (currentScan.current) return
     setSelection(undefined)
     const requestedQuery = query
     const request = overviewRequestGate.begin("scan")
@@ -338,25 +353,32 @@ export function UsagePage({
     setBusy(true)
     try {
       const next = await call("usage_refresh", { query: requestedQuery })
-      if (
-        !mounted.current ||
-        !overviewRequestGate.isCurrent(request) ||
-        activeQuery.current !== requestedQuery
-      )
+      if (!mounted.current || activeQuery.current !== requestedQuery) {
+        if (next.warnings.length)
+          toast.add({
+            title: "部分用量日志未能完整读取",
+            description: next.warnings[0]?.message,
+            type: "warning",
+          })
         return
+      }
+      if (!overviewRequestGate.isCurrent(request)) return
+      setScanFailure(undefined)
       setOverview(next)
-      toast.add({
-        title: next.warnings.length ? "用量已刷新，但有部分警告" : "用量已刷新",
-        description: next.warnings[0]?.message,
-        type: next.warnings.length ? "warning" : "success",
-      })
+      setStaleOverview(undefined)
+      if (!next.warnings.length)
+        toast.add({ title: "用量已刷新", type: "success" })
     } catch (reason) {
-      if (!mounted.current || !overviewRequestGate.isCurrent(request)) return
-      toast.add({
-        title: "刷新失败",
-        description: errorMessage(reason),
-        type: "error",
-      })
+      const message = errorMessage(reason)
+      if (!mounted.current || activeQuery.current !== requestedQuery) {
+        toast.add({
+          title: "用量扫描失败",
+          description: message,
+          type: "error",
+        })
+      } else if (overviewRequestGate.isCurrent(request)) {
+        setScanFailure({ query: requestedQuery, message })
+      }
     } finally {
       overviewRequestGate.finish(request)
       if (mounted.current && currentScan.current === request) {
@@ -367,27 +389,60 @@ export function UsagePage({
   }
 
   const deleteRule = async (id: string) => {
-    if (pricingMutationActive.current) return
+    if (pricingMutationActive.current || rulesPending) return
+    if (
+      !deleteTarget ||
+      rulesError ||
+      !rules?.some(
+        (r) =>
+          r.id === id &&
+          r.version === deleteTarget.version &&
+          r.updatedAtMs === deleteTarget.updatedAtMs
+      )
+    ) {
+      setDeleteTarget(undefined)
+      toast.add({ title: "价格规则已变化，请重新确认", type: "warning" })
+      return
+    }
     pricingMutationActive.current = true
     setPricingMutation(id)
     try {
       await call("usage_delete_pricing_rule", { id })
+      retiredRules.current.add(id)
       setDeleteTarget(undefined)
       setRules((current) => (current ?? []).filter((rule) => rule.id !== id))
       try {
         await call("usage_reprice", { range: query.range })
-        await reloadOverview(query)
-        toast.add({ title: "价格规则已删除", type: "success" })
       } catch (reason) {
         toast.add({
-          title: "价格规则已删除，但重新计价失败",
+          title: "规则已删除，重新计价失败",
           description: errorMessage(reason),
           type: "warning",
         })
+        return
       }
+      const current = activeQuery.current
+      if (
+        current.range.startAtMs < query.range.endAtMs &&
+        query.range.startAtMs < current.range.endAtMs
+      ) {
+        try {
+          await reloadOverview(current)
+        } catch (reason) {
+          if (mounted.current && current === activeQuery.current)
+            setStaleOverview({
+              query: current,
+              title: "规则已删除并重新计价，费用概览刷新失败",
+              message: errorMessage(reason),
+            })
+          return
+        }
+      }
+      if (mounted.current)
+        toast.add({ title: "价格规则已删除并重算", type: "success" })
     } catch (reason) {
       toast.add({
-        title: "删除失败",
+        title: "价格规则删除失败",
         description: errorMessage(reason),
         type: "error",
       })
@@ -407,10 +462,6 @@ export function UsagePage({
     setRuleOpen(true)
   }
 
-  const points = useMemo(
-    () => trendPointsToSeries(overview?.trendPoints ?? [], hourly),
-    [hourly, overview]
-  )
   const cacheRows = useMemo(
     () =>
       overview?.rows.filter(
@@ -452,15 +503,28 @@ export function UsagePage({
       </div>
     )
 
-  const priceCoverage = usagePriceCoverage(overview)
-
   return (
     <div className="flex min-h-full flex-col gap-3 px-3 pt-1 pb-3">
-      {overviewError && (
+      {scanFailure?.query === query && (
         <Alert variant="destructive">
           <HugeiconsIcon icon={InformationCircleIcon} />
-          <AlertTitle>用量刷新失败</AlertTitle>
-          <AlertDescription>{overviewError}</AlertDescription>
+          <AlertTitle>用量刷新失败，仍显示上次数据</AlertTitle>
+          <AlertDescription>{scanFailure.message}</AlertDescription>
+        </Alert>
+      )}
+      {(staleOverview?.query === query || overviewError) && (
+        <Alert variant="destructive">
+          <HugeiconsIcon icon={InformationCircleIcon} />
+          <AlertTitle>
+            {staleOverview?.query === query
+              ? staleOverview.title
+              : "用量刷新失败，仍显示上次数据"}
+          </AlertTitle>
+          <AlertDescription>
+            {staleOverview?.query === query
+              ? staleOverview.message
+              : overviewError}
+          </AlertDescription>
         </Alert>
       )}
       {overview.warnings.length > 0 && (
@@ -468,10 +532,9 @@ export function UsagePage({
           <HugeiconsIcon icon={InformationCircleIcon} />
           <AlertTitle>部分用量日志未能完整读取</AlertTitle>
           <AlertDescription>
-            {overview.warnings[0]?.message}
-            {overview.warnings.length > 1
-              ? `（另有 ${overview.warnings.length - 1} 条警告）`
-              : ""}
+            {overview.warnings.map((warning, index) => (
+              <div key={index}>{warning.message}</div>
+            ))}
           </AlertDescription>
         </Alert>
       )}
@@ -483,7 +546,7 @@ export function UsagePage({
         </Alert>
       )}
       <Card size="sm" className="shrink-0">
-        <CardHeader className="flex flex-wrap items-center gap-x-3 border-b">
+        <CardHeader className="flex flex-wrap items-center gap-x-3">
           <CardTitle>用量趋势</CardTitle>
           <CardDescription className="text-xs tabular-nums">
             {formatRange(overview.range)} ·{" "}
@@ -508,65 +571,11 @@ export function UsagePage({
           </CardAction>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          <ChartContainer
-            config={usageChartConfig}
+          <UsageTrend
+            data={overview.trendPoints}
+            hourly={hourly}
             className="aspect-auto h-32 w-full tabular-nums"
-            initialDimension={{ width: 600, height: 128 }}
-          >
-            <LineChart
-              data={points}
-              margin={{ left: 0, right: 22, top: 8, bottom: 0 }}
-            >
-              <CartesianGrid vertical={false} strokeDasharray="4 4" />
-              <XAxis
-                dataKey="date"
-                tickLine={false}
-                axisLine={false}
-                tickMargin={6}
-                interval="preserveStartEnd"
-                minTickGap={32}
-                tickFormatter={
-                  hourly ? (label: string) => label.slice(-5) : undefined
-                }
-              />
-              <YAxis
-                width={56}
-                tickCount={3}
-                interval="preserveStartEnd"
-                tickLine={false}
-                axisLine={false}
-                tickMargin={8}
-                tickFormatter={tokenTickFormatter}
-              />
-              <ChartTooltip
-                cursor={false}
-                content={<ChartTooltipContent indicator="line" />}
-              />
-              <ChartLegend content={<ChartLegendContent />} />
-              <Line
-                dataKey="input"
-                type="linear"
-                stroke="var(--color-input)"
-                strokeWidth={2}
-                dot={points.length === 1}
-              />
-              <Line
-                dataKey="output"
-                type="linear"
-                stroke="var(--color-output)"
-                strokeWidth={2}
-                dot={points.length === 1}
-              />
-              <Line
-                dataKey="cache"
-                type="linear"
-                stroke="var(--color-cache)"
-                strokeWidth={1.75}
-                strokeDasharray="5 4"
-                dot={points.length === 1}
-              />
-            </LineChart>
-          </ChartContainer>
+          />
           <div className="grid grid-cols-4 divide-x divide-border">
             <Metric
               label="总 Token"
@@ -580,259 +589,232 @@ export function UsagePage({
               label="缓存命中"
               value={formatPercent(cacheHitRate(overview.totals.tokens))}
             />
-            <Metric
-              label={
-                priceCoverage === "partial"
-                  ? "已计价部分"
-                  : hasSubscriptions
-                    ? "API 参考费用"
-                    : "估算费用"
-              }
-              value={
-                priceCoverage === "missing"
-                  ? "未定价"
-                  : formatUsd(overview.totals.estimatedCostMicrousd)
-              }
-            />
+            <Metric {...usageCostSummary(overview)} />
           </div>
         </CardContent>
       </Card>
 
-      <Card size="sm" className="min-h-52 flex-1">
-        <Tabs
-          value={tab}
-          onValueChange={setTab}
-          className="flex min-h-0 flex-1 flex-col"
-        >
-          <CardHeader className="grid grid-cols-[1fr_auto] items-center border-b">
-            <TabsList>
-              <TabsTrigger value="details">明细</TabsTrigger>
-              <TabsTrigger value="cache">缓存</TabsTrigger>
-              <TabsTrigger value="pricing">价格规则</TabsTrigger>
-            </TabsList>
-            {tab === "pricing" && (
-              <Button
-                size="sm"
-                disabled={Boolean(pricingMutation)}
-                onClick={openNewRule}
-              >
-                <HugeiconsIcon icon={Add01Icon} data-icon="inline-start" />
-                添加规则
-              </Button>
-            )}
-          </CardHeader>
-          <CardContent className="min-h-0 flex-1">
-            <TabsContent value="details" className="mt-0">
-              {overview.rows.length ? (
-                <ItemGroup>
-                  {overview.rows.map((row) => (
-                    <Item
-                      key={row.key}
-                      size="xs"
-                      variant="outline"
-                      className="flex-nowrap"
-                      render={<button type="button" />}
-                      onClick={() =>
-                        setSelection({ row, query, refreshRevision })
-                      }
-                    >
-                      <ItemContent>
-                        <ItemTitle>
-                          <span className="truncate">
-                            {groupBy === "model" ? row.model : row.sourceName}
-                          </span>
-                        </ItemTitle>
-                        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-                          <ItemDescription>
-                            {formatInteger(row.requests)} 次请求
-                          </ItemDescription>
-                          <OutputSpeeds rows={row.outputSpeeds} compact />
-                        </div>
-                      </ItemContent>
-                      <ItemActions className="text-right">
-                        <div>
-                          <div className="font-medium tabular-nums">
-                            {usagePrice(row)}
-                          </div>
-                          <div className="text-xs text-muted-foreground tabular-nums">
-                            {formatTokens(row.tokens.totalTokens)} Token
-                          </div>
-                        </div>
-                      </ItemActions>
-                    </Item>
-                  ))}
-                </ItemGroup>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <HugeiconsIcon icon={InformationCircleIcon} />
-                    </EmptyMedia>
-                    <EmptyTitle>暂无用量</EmptyTitle>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </TabsContent>
-            <TabsContent value="pricing" className="mt-0">
-              <Alert className="mb-3">
-                <HugeiconsIcon icon={InformationCircleIcon} />
-                <AlertTitle>
-                  {hasSubscriptions
-                    ? "OpenAI 官方 API 参考价格"
-                    : "OpenAI 官方参考价格"}
-                  <Badge variant="secondary">
-                    {officialPricingError
-                      ? "同步失败"
-                      : officialCatalog
-                        ? officialCatalog.status === "waiting"
-                          ? "待同步"
-                          : `${officialCatalog.modelCount} 个模型`
-                        : "读取中"}
-                  </Badge>
-                </AlertTitle>
-                {officialPricingError ? (
-                  <AlertDescription className="truncate">
-                    同步失败：{officialPricingError}
-                  </AlertDescription>
-                ) : officialCatalog?.fetchedAtMs ? (
-                  <AlertDescription className="truncate">
-                    上次同步 {formatDate(officialCatalog.fetchedAtMs, true)}
-                  </AlertDescription>
-                ) : null}
-                {overview.subscriptionPricingWarning && hasSubscriptions && (
-                  <AlertDescription>
-                    {overview.subscriptionPricingWarning}
-                  </AlertDescription>
+      <Tabs
+        value={tab}
+        onValueChange={setTab}
+        className="flex flex-1 flex-col gap-1 px-3"
+      >
+        <div className="flex items-center justify-between gap-2 border-b">
+          <TabsList variant="line">
+            <TabsTrigger value="details">明细</TabsTrigger>
+            <TabsTrigger value="cache">缓存</TabsTrigger>
+            <TabsTrigger value="pricing">价格规则</TabsTrigger>
+          </TabsList>
+          {tab === "pricing" && (
+            <Button
+              size="sm"
+              disabled={Boolean(pricingMutation || rulesUnavailable)}
+              onClick={openNewRule}
+            >
+              <HugeiconsIcon icon={Add01Icon} data-icon="inline-start" />
+              添加规则
+            </Button>
+          )}
+        </div>
+        <TabsContent value="details" className="mt-0">
+          {overview.rows.length ? (
+            <ItemGroup className="gap-0! divide-y">
+              {overview.rows.map((row) => (
+                <Item
+                  key={row.key}
+                  size="xs"
+                  variant="row"
+                  className="flex-nowrap"
+                  render={<button type="button" />}
+                  onClick={() => setSelection({ row, query, refreshRevision })}
+                >
+                  <ItemContent>
+                    <ItemTitle>
+                      <span className="truncate">
+                        {groupBy === "model" ? row.model : row.sourceName}
+                      </span>
+                    </ItemTitle>
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                      <ItemDescription>
+                        {formatInteger(row.requests)} 次请求
+                      </ItemDescription>
+                      <OutputSpeeds rows={row.outputSpeeds} compact />
+                    </div>
+                  </ItemContent>
+                  <ItemActions className="text-right">
+                    <div>
+                      <div className="font-medium tabular-nums">
+                        {usagePrice(row)}
+                      </div>
+                      <div className="text-xs text-muted-foreground tabular-nums">
+                        {formatTokens(row.tokens.totalTokens)} Token
+                      </div>
+                    </div>
+                  </ItemActions>
+                </Item>
+              ))}
+            </ItemGroup>
+          ) : (
+            <Empty>
+              <EmptyHeader>
+                <EmptyTitle>暂无用量</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          )}
+        </TabsContent>
+        <TabsContent value="pricing" className="mt-0">
+          <div className="flex items-center justify-between gap-3 border-b py-3">
+            <div className="flex min-w-0 flex-col gap-1">
+              <div className="flex flex-wrap items-baseline gap-x-2 text-sm font-medium">
+                {hasSubscriptions
+                  ? "OpenAI 官方 API 参考价格"
+                  : "OpenAI 官方参考价格"}
+                {(officialCatalog || !officialPricingError) && (
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {!officialCatalog
+                      ? "读取中"
+                      : officialCatalog.status === "waiting"
+                        ? "待同步"
+                        : `${officialCatalog.modelCount} 个模型`}
+                    {officialCatalog?.fetchedAtMs
+                      ? ` · 上次同步 ${formatDate(officialCatalog.fetchedAtMs, true)}`
+                      : null}
+                  </span>
                 )}
-                <AlertAction>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={syncing}
-                    onClick={() => void syncOfficialPricing()}
+              </div>
+              {officialPricingError && (
+                <p
+                  role="alert"
+                  className="text-xs wrap-anywhere text-destructive"
+                >
+                  同步失败：{officialPricingError}
+                </p>
+              )}
+              {overview.subscriptionPricingWarning && hasSubscriptions && (
+                <p className="text-xs text-muted-foreground">
+                  {overview.subscriptionPricingWarning}
+                </p>
+              )}
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={syncing}
+              onClick={() => {
+                setSyncing(true)
+                void syncOfficialPricing(officialCatalog)
+              }}
+            >
+              {syncing && <Spinner data-icon="inline-start" />}
+              {officialPricingError ? "重试" : "同步"}
+            </Button>
+          </div>
+          {!rules ? (
+            rulesError ? null : (
+              <Skeleton className="h-24 rounded-xl" />
+            )
+          ) : rules.length ? (
+            <ItemGroup className="gap-0! divide-y">
+              {rules.map((rule) => {
+                const source = pricingSourceLabel(rule, providers)
+                const label = `${rule.modelPattern}，${source}`
+                return (
+                  <Item
+                    key={rule.id}
+                    size="xs"
+                    variant="row"
+                    className="flex-nowrap"
                   >
-                    {syncing ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <HugeiconsIcon
-                        icon={Refresh01Icon}
-                        data-icon="inline-start"
-                      />
-                    )}
-                    {officialPricingError ? "重试" : "同步"}
-                  </Button>
-                </AlertAction>
-              </Alert>
-              {!rules ? (
-                rulesError ? null : (
-                  <Skeleton className="h-24 rounded-xl" />
+                    <ItemContent>
+                      <ItemTitle className="line-clamp-none wrap-anywhere">
+                        {rule.modelPattern}
+                      </ItemTitle>
+                      <ItemDescription className="line-clamp-none wrap-anywhere">
+                        {source} · {pricingSummary(rule)}
+                      </ItemDescription>
+                    </ItemContent>
+                    <ItemActions>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`编辑规则：${label}`}
+                        disabled={Boolean(pricingMutation || rulesUnavailable)}
+                        onClick={() => openEditRule(rule)}
+                      >
+                        <HugeiconsIcon icon={Edit02Icon} />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`删除规则：${label}`}
+                        disabled={Boolean(pricingMutation || rulesUnavailable)}
+                        onClick={() => setDeleteTarget(rule)}
+                      >
+                        {pricingMutation === rule.id ? (
+                          <Spinner />
+                        ) : (
+                          <HugeiconsIcon icon={Delete02Icon} />
+                        )}
+                      </Button>
+                    </ItemActions>
+                  </Item>
                 )
-              ) : rules.length ? (
-                <ItemGroup>
-                  {rules.map((rule) => (
-                    <Item
-                      key={rule.id}
-                      size="xs"
-                      variant="outline"
-                      className="flex-nowrap"
-                    >
-                      <ItemContent>
-                        <ItemTitle>
-                          {rule.modelPattern}
-                          <Badge variant="secondary">
-                            {billingModeLabel(rule.billingMode)}
-                          </Badge>
-                        </ItemTitle>
-                        <ItemDescription>
-                          {pricingSourceLabel(rule, providers)} ·{" "}
-                          {pricingSummary(rule)}
-                        </ItemDescription>
-                      </ItemContent>
-                      <ItemActions>
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          aria-label="编辑规则"
-                          disabled={Boolean(pricingMutation)}
-                          onClick={() => openEditRule(rule)}
-                        >
-                          <HugeiconsIcon icon={Edit02Icon} />
-                        </Button>
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          aria-label="删除规则"
-                          disabled={Boolean(pricingMutation)}
-                          onClick={() => setDeleteTarget(rule)}
-                        >
-                          {pricingMutation === rule.id ? (
-                            <Spinner />
-                          ) : (
-                            <HugeiconsIcon icon={Delete02Icon} />
-                          )}
-                        </Button>
-                      </ItemActions>
-                    </Item>
-                  ))}
-                </ItemGroup>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>暂无自定义价格规则</EmptyTitle>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </TabsContent>
-            <TabsContent value="cache" className="mt-0">
-              {cacheRows.length ? (
-                <ItemGroup>
-                  {cacheRows.map((row) => (
-                    <Item
-                      key={row.key}
-                      size="xs"
-                      variant="outline"
-                      className="flex-nowrap"
-                      render={<button type="button" />}
-                      onClick={() =>
-                        setSelection({ row, query, refreshRevision })
-                      }
-                    >
-                      <ItemContent>
-                        <ItemTitle>
-                          {groupBy === "model" ? row.model : row.sourceName}
-                        </ItemTitle>
-                        <ItemDescription>
-                          读取 {formatTokens(row.tokens.cachedInputTokens)} ·
-                          写入 {formatTokens(row.tokens.cacheWriteInputTokens)}
-                        </ItemDescription>
-                      </ItemContent>
-                      <ItemActions className="text-right">
-                        <div>
-                          <div className="font-medium tabular-nums">
-                            {formatPercent(cacheHitRate(row.tokens))}
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            命中率
-                          </div>
-                        </div>
-                      </ItemActions>
-                    </Item>
-                  ))}
-                </ItemGroup>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <HugeiconsIcon icon={Database02Icon} />
-                    </EmptyMedia>
-                    <EmptyTitle>暂无缓存数据</EmptyTitle>
-                  </EmptyHeader>
-                </Empty>
-              )}
-            </TabsContent>
-          </CardContent>
-        </Tabs>
-      </Card>
+              })}
+            </ItemGroup>
+          ) : (
+            <Empty>
+              <EmptyHeader>
+                <EmptyTitle>暂无自定义价格规则</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          )}
+        </TabsContent>
+        <TabsContent value="cache" className="mt-0">
+          {cacheRows.length ? (
+            <>
+              <div className="pt-2 pr-3 text-right text-xs text-muted-foreground">
+                命中率
+              </div>
+              <ItemGroup className="gap-0! divide-y">
+                {cacheRows.map((row) => (
+                  <Item
+                    key={row.key}
+                    size="xs"
+                    variant="row"
+                    className="flex-nowrap"
+                    render={<button type="button" />}
+                    onClick={() =>
+                      setSelection({ row, query, refreshRevision })
+                    }
+                  >
+                    <ItemContent>
+                      <ItemTitle>
+                        {groupBy === "model" ? row.model : row.sourceName}
+                      </ItemTitle>
+                      <ItemDescription>
+                        读取 {formatTokens(row.tokens.cachedInputTokens)} · 写入{" "}
+                        {formatTokens(row.tokens.cacheWriteInputTokens)}
+                      </ItemDescription>
+                    </ItemContent>
+                    <ItemActions className="text-right">
+                      <div className="font-medium tabular-nums">
+                        <span className="sr-only">命中率 </span>
+                        {formatPercent(cacheHitRate(row.tokens))}
+                      </div>
+                    </ItemActions>
+                  </Item>
+                ))}
+              </ItemGroup>
+            </>
+          ) : (
+            <Empty>
+              <EmptyHeader>
+                <EmptyTitle>暂无缓存数据</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          )}
+        </TabsContent>
+      </Tabs>
 
       <UsageDetail
         row={selected}
@@ -849,11 +831,11 @@ export function UsagePage({
         <AlertDialogContent aria-busy={Boolean(pricingMutation)}>
           <AlertDialogHeader>
             <AlertDialogTitle className="break-all">
-              删除价格规则“{deleteTarget?.modelPattern}”？
+              删除{deleteTarget && pricingSourceLabel(deleteTarget, providers)}
+              的价格规则“{deleteTarget?.modelPattern}”？
             </AlertDialogTitle>
             <AlertDialogDescription>
-              将移除该规则，并重算 {formatRange(query.range)}{" "}
-              的历史费用估算。此操作无法撤销。
+              将重算 {formatRange(query.range)} 的历史费用估算。此操作无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -862,7 +844,7 @@ export function UsagePage({
             </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={Boolean(pricingMutation)}
+              disabled={Boolean(pricingMutation || rulesUnavailable)}
               onClick={() => deleteTarget && void deleteRule(deleteTarget.id)}
             >
               {pricingMutation && <Spinner data-icon="inline-start" />}
@@ -878,6 +860,7 @@ export function UsagePage({
         modelOptions={modelOptions}
         providers={providers}
         rules={rules ?? []}
+        rulesUnavailable={rulesUnavailable}
         editingRule={editingRule}
         onOpenChange={(open) => {
           setRuleOpen(open)
@@ -889,15 +872,6 @@ export function UsagePage({
           onRefresh()
         }}
       />
-    </div>
-  )
-}
-
-function Metric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1 px-3 first:pl-0 last:pr-0">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-base font-medium tabular-nums">{value}</span>
     </div>
   )
 }

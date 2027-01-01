@@ -22,8 +22,8 @@ export function resetCreditFailure(reason: unknown) {
   }
   return {
     unknown: true,
-    message: message.includes("结果未知")
+    message: message.includes("请勿重复提交")
       ? message
-      : `${message} 结果可能未知，未自动重试。`,
+      : `使用结果待确认，请勿重复提交。${message}`,
   }
 }

@@ -1,3 +1,6 @@
+import { createContext, useCallback, useContext, useRef, useState } from "react"
+import { errorMessage } from "@/lib/format"
+import type { Provider } from "@/types"
 import { call } from "@/lib/ipc"
 import type {
   AccountQuota,
@@ -36,6 +39,83 @@ export function refreshAccountLogin(id: string) {
 
 export function syncProviderModels(id: string) {
   return call("connections_list_models", { id })
+}
+
+type ModelSync = {
+  url: string
+  revision: number
+  models?: string[]
+  error?: string
+  empty: boolean
+}
+export function useModelSyncState() {
+  const [results, setResults] = useState<Record<string, ModelSync>>({})
+  const requests = useRef(new Map<string, Promise<ModelSync>>())
+  function record(provider: Provider, empty: boolean, error?: string) {
+    const next = {
+      url: provider.baseUrl,
+      revision: provider.updatedAt,
+      models: provider.availableModels,
+      empty,
+      error,
+    }
+    setResults((prev) => ({ ...prev, [provider.id]: next }))
+    return next
+  }
+  function status(provider: Provider) {
+    const state = results[provider.id]
+    return state?.url === provider.baseUrl &&
+      state.revision === provider.updatedAt &&
+      state.models?.length === provider.availableModels?.length &&
+      (state.models?.every(
+        (name, i) => name === provider.availableModels?.[i]
+      ) ??
+        true)
+      ? state
+      : undefined
+  }
+  function sync(provider: Provider) {
+    const key = JSON.stringify([
+      provider.id,
+      provider.baseUrl,
+      provider.updatedAt,
+    ])
+    const pending = requests.current.get(key)
+    if (pending) return pending
+    const request = syncProviderModels(provider.id)
+      .then(
+        (models) => record(provider, !models.length),
+        (reason) => record(provider, false, errorMessage(reason))
+      )
+      .finally(() => requests.current.delete(key))
+    requests.current.set(key, request)
+    return request
+  }
+  function saved(provider: Provider) {
+    record(
+      provider,
+      provider.modelSync === "empty",
+      provider.modelSync === "failed" ? "同步失败" : undefined
+    )
+  }
+  const clear = useCallback((id: string) => {
+    setResults((previous) => {
+      if (!previous[id]) return previous
+      const next = { ...previous }
+      delete next[id]
+      return next
+    })
+  }, [])
+  return { sync, status, saved, clear }
+}
+
+export const ModelSyncContext = createContext<ReturnType<
+  typeof useModelSyncState
+> | null>(null)
+export function useModelSync() {
+  const shared = useContext(ModelSyncContext)
+  const local = useModelSyncState()
+  return shared ?? local
 }
 
 export async function testProviderConnection(id: string) {

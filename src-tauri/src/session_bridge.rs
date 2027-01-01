@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const EVENT: &str = "sessions-changed";
 const BINDING: &str = "__codexToolsSessionEvent";
-const DISCONNECTED: &str = "请完全退出 Codex，再从 CodexTools 的概览页启动 Codex以开启会话同步。";
+const DISCONNECTED: &str = "会话同步未连接，请检查 Codex 运行状态。";
 const SCRIPT: &str = include_str!("session_bridge.js");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,9 +243,10 @@ impl SessionBridge {
         let snapshot = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
         let connected = snapshot.connected && snapshot.home == home;
         SessionSyncStatus {
+            pending_thread_ids: Vec::new(),
             connected,
             message: if connected {
-                "已连接 Codex，会话操作将自动同步。".into()
+                "会话同步已连接".into()
             } else {
                 DISCONNECTED.into()
             },

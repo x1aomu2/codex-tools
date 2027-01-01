@@ -16,7 +16,6 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import { ItemGroup } from "@/components/ui/item"
 import {
   Sheet,
@@ -29,30 +28,29 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { hiddenOverlayStyles } from "@/components/ui/overlay-styles"
 import { toast } from "@/components/ui/toast"
-import { errorMessage, formatDate } from "@/lib/format"
-import { useAsyncAction } from "@/hooks/use-async-action"
-import { call } from "@/lib/ipc"
-import type {
-  OfficialAccountView,
-  Provider,
-  ProviderOverview,
-  RepairResult,
-} from "@/types"
+import { useAsyncAction, type ActionFeedback } from "@/hooks/use-async-action"
+import {
+  deletionPlan,
+  deleteConfirmed,
+  sameDeletion,
+  type DeletePlan,
+} from "./connection-deletion"
+import { DeleteScope } from "./delete-scope"
+import type { OfficialAccountView, Provider, ProviderOverview } from "@/types"
 
 import { AccountManagerDialog } from "./account-manager-dialog"
+import { accountTitle } from "@/lib/connection-identity"
 import { AccountRemarkDialog } from "./account-remark-dialog"
 import {
-  accountDescription,
   accountPlanText,
   accountIsExpired,
   accountWorkspaceIsDeactivated,
-  buildFallbackCandidates,
-  credentialMaintenanceMessage,
+  loginFeedback,
+  activationFeedback,
+  activateConfirmed,
   emptyProvider,
-  effectiveModelCount,
+  modelSummary,
   quotaStatusText,
-  repairWarning,
-  switchActiveConnection,
   type ConnectionKind,
 } from "./connection-utils"
 import {
@@ -63,47 +61,22 @@ import {
 import {
   refreshAccountLogin,
   refreshAccountQuota,
-  syncProviderModels,
+  useModelSync,
   testProviderConnection,
 } from "./connection-actions"
 import {
   cloneProviderForEditing,
   ProviderEditorDialog,
 } from "./provider-editor-dialog"
-import { displayQuotaWindows } from "./quota-estimate"
+import { displayQuotaWindows, quotaResetLabel } from "./quota-estimate"
 import { resetCreditCountText } from "./reset-credits"
 
 type ConnectionPage = "dashboard" | "providers"
 
-type DeleteTarget = {
-  active: boolean
-  id: string
-  kind: ConnectionKind
-  name: string
-}
-
 const EMPTY_ACCOUNTS: OfficialAccountView[] = []
 const EMPTY_PROVIDERS: Provider[] = []
 const EMPTY_SELECTION: readonly string[] = []
-const DELETE_NAME_MAX_LENGTH = 16
-
-function truncateDeleteName(name: string) {
-  const characters = Array.from(name)
-  return characters.length > DELETE_NAME_MAX_LENGTH
-    ? `${characters.slice(0, DELETE_NAME_MAX_LENGTH).join("")}…`
-    : name
-}
-
-function accountTitle(account: OfficialAccountView) {
-  return (
-    account.remark.trim() ||
-    account.name.trim() ||
-    account.email.trim() ||
-    "OpenAI 账号"
-  )
-}
-
-function AccountConnectionDetails({
+export function AccountConnectionDetails({
   account,
 }: {
   account: OfficialAccountView
@@ -115,22 +88,14 @@ function AccountConnectionDetails({
 
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
-        <span className="min-w-0 break-words whitespace-normal">
-          {accountPlanText(account)}
-        </span>
-        {email && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="min-w-0 break-words whitespace-normal">
-              {email}
-            </span>
-          </>
-        )}
-        <>
-          <span aria-hidden="true">·</span>
-          <span>{resetCreditCountText(account)}</span>
-        </>
+      <div className="min-w-0 text-xs [overflow-wrap:anywhere] text-muted-foreground">
+        {[
+          accountPlanText(account),
+          email && email !== accountTitle(account) ? email : "",
+          resetCreditCountText(account),
+        ]
+          .filter(Boolean)
+          .join(" · ")}
       </div>
 
       {quotaWindows.length ? (
@@ -144,26 +109,24 @@ function AccountConnectionDetails({
           {quotaWindows.map((quota) => (
             <div
               key={`${quota.windowSeconds}-${quota.resetAt ?? "missing"}`}
-              className="min-w-0 rounded-lg border border-border/70 bg-muted/30 px-2 py-1.5"
+              className="min-w-0"
             >
               <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-                <Badge
-                  variant="outline"
-                  className="h-4 px-1.5 text-xs leading-none"
-                >
+                <span className="font-medium text-foreground">
                   {quota.label}
-                </Badge>
+                </span>
                 <span className="min-w-0 break-words whitespace-normal tabular-nums">
                   {quota.remainingPercent.toFixed(1)}% 可用
                 </span>
               </div>
               <div className="mt-0.5 min-w-0 text-xs leading-relaxed break-words whitespace-normal text-muted-foreground">
-                {quota.resetAt ? formatDate(quota.resetAt, true) : "—"} 重置
+                {quotaResetLabel(quota)}
               </div>
             </div>
           ))}
         </div>
-      ) : (
+      ) : account.quota.status === "unauthorized" &&
+        !accountWorkspaceIsDeactivated(account) ? null : (
         <p className="min-w-0 text-xs leading-relaxed break-words whitespace-normal text-muted-foreground">
           {quotaStatusText(account)}
         </p>
@@ -189,12 +152,13 @@ export function ConnectionManagerSheet({
   onSelectedIdChange: (id: string) => void
   onChanged: () => void
 }) {
-  const { busy: pending, begin, end } = useAsyncAction<PendingAction>()
+  const { busy: pending, begin, end, run } = useAsyncAction<PendingAction>()
+  const modelSync = useModelSync()
   const [remarkAccount, setRemarkAccount] = useState<OfficialAccountView>()
   const [providerDraft, setProviderDraft] = useState<Provider>(emptyProvider())
   const [providerEditorOpen, setProviderEditorOpen] = useState(false)
   const latestSavedProviders = useRef(new Map<string, Provider>())
-  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>()
+  const [deleteTarget, setDeleteTarget] = useState<DeletePlan>()
   const [accountManagerOpen, setAccountManagerOpen] = useState(false)
 
   const accounts = connections?.officialAccounts ?? EMPTY_ACCOUNTS
@@ -204,53 +168,42 @@ export function ConnectionManagerSheet({
     remarkAccount || providerEditorOpen || deleteTarget || accountManagerOpen
   )
 
-  const runAction = async <T,>(
+  const runAction = <T,>(
     action: PendingAction["action"],
     id: string,
     task: () => Promise<T>,
-    success: string,
-    successDescription?: (result: T) => string | undefined
-  ) => {
-    const key: PendingAction = { action, id }
-    if (!begin(key)) return false
-    try {
-      const result = await task()
-      onChanged()
-      toast.add({
-        title: success,
-        description: successDescription?.(result),
-        type: "success",
-      })
-      return true
-    } catch (reason) {
-      toast.add({
-        title: "操作失败",
-        description: errorMessage(reason),
-        type: "error",
-      })
-      return false
-    } finally {
-      end(key)
-    }
-  }
+    feedback: string | ((value: T) => ActionFeedback)
+  ) =>
+    run({ action, id }, task, {
+      feedback,
+      failure: {
+        activate: "切换连接失败",
+        delete: "删除连接失败",
+        quota: "刷新额度失败",
+        login: "刷新登录失败",
+        models: "同步模型失败",
+        test: "连接测试失败",
+        remark: "保存备注失败",
+      }[action],
+      onSettled: onChanged,
+    })
 
   const activate = async (kind: ConnectionKind, id: string) => {
     const item =
       kind === "account"
         ? accounts.find((account) => account.id === id)
         : providers.find((provider) => provider.id === id)
-    if (!item || item.active || pending) return
+    if (!connections || !item || item.active || pending) return
     const activated = await runAction(
       "activate",
       id,
-      () =>
-        kind === "account"
-          ? call("connections_activate_account", { id })
-          : call("connections_activate", { id }),
-      "连接已切换",
-      repairWarning
+      () => activateConfirmed(connections, kind, id),
+      activationFeedback
     )
-    if (activated) onSelectedIdChange(id)
+    if (activated) {
+      if (kind === "provider") modelSync.clear(id)
+      onSelectedIdChange(id)
+    }
   }
 
   const editAccount = (account: OfficialAccountView) => {
@@ -267,107 +220,44 @@ export function ConnectionManagerSheet({
     setProviderEditorOpen(true)
   }
 
-  const excludedIdsFor = (target: DeleteTarget) =>
-    target.kind === "account" ? new Set([target.id]) : new Set<string>()
-
-  const requestDelete = (target: DeleteTarget) => {
+  const planFor = (kind: ConnectionKind, id: string) =>
+    deletionPlan({ officialAccounts: accounts, providers }, kind, new Set([id]))
+  const requestDelete = (kind: ConnectionKind, id: string) => {
     if (pending) return
-    const excludedProviderId =
-      target.kind === "provider" ? target.id : undefined
-    const candidates = buildFallbackCandidates(
-      accounts,
-      providers,
-      excludedIdsFor(target),
-      excludedProviderId
-    )
-    if (target.active && candidates.length === 0) {
+    const plan = planFor(kind, id)
+    if (!plan) return
+    if (plan.targets[0]?.active && !plan.fallbacks.length) {
       toast.add({
-        title: `无法删除“${target.name}”`,
-        description: "至少保留一个可用连接，才能删除当前连接。",
+        title: "无法删除当前连接",
+        description: "至少保留一个可用连接。",
         type: "error",
       })
       return
     }
-    setDeleteTarget(target)
+    setDeleteTarget(plan)
   }
-
+  const changed =
+    deleteTarget &&
+    !sameDeletion(
+      deleteTarget,
+      planFor(deleteTarget.kind, deleteTarget.targets[0]!.id)
+    )
   const deleteConnection = async () => {
-    const target = deleteTarget
-    if (!target) return
-    const key: PendingAction = { action: "delete", id: target.id }
+    if (!deleteTarget || changed) return
+    const key: PendingAction = {
+      action: "delete",
+      id: deleteTarget.targets[0]!.id,
+    }
     if (!begin(key)) return
-
-    let switchedId: string | undefined
-    let switchRepair: RepairResult | undefined
-    let lastSwitchError: unknown
     try {
-      if (target.active) {
-        const excludedProviderId =
-          target.kind === "provider" ? target.id : undefined
-        const switchResult = await switchActiveConnection(
-          buildFallbackCandidates(
-            accounts,
-            providers,
-            excludedIdsFor(target),
-            excludedProviderId
-          )
-        )
-        switchedId = switchResult.switchedId
-        switchRepair = switchResult.repair
-        lastSwitchError = switchResult.error
-
-        if (!switchedId) {
-          onChanged()
-          toast.add({
-            title: "无法切换连接，未执行删除",
-            description: lastSwitchError
-              ? `其余连接均无法启用：${errorMessage(lastSwitchError)}`
-              : "至少保留一个可用连接，才能删除当前连接。",
-            type: "error",
-          })
-          setDeleteTarget(undefined)
-          return
-        }
-      }
-
-      await (target.kind === "account"
-        ? call("connections_delete_accounts", { ids: [target.id] })
-        : call("connections_delete_provider", { id: target.id }))
-
-      if (!selectedId || selectedId === target.id) {
-        const remaining = [
-          ...accounts.filter(
-            (account) =>
-              !(target.kind === "account" && account.id === target.id)
-          ),
-          ...providers.filter(
-            (provider) =>
-              !(target.kind === "provider" && provider.id === target.id)
-          ),
-        ]
-        const nextId =
-          switchedId ??
-          remaining.find((connection) => connection.active)?.id ??
-          remaining[0]?.id ??
-          ""
-        onSelectedIdChange(nextId)
-      }
-
-      onChanged()
-      toast.add({
-        title: `已删除“${target.name}”`,
-        description: switchRepair ? repairWarning(switchRepair) : undefined,
-        type: "success",
-      })
+      await deleteConfirmed(
+        deleteTarget,
+        selectedId,
+        onSelectedIdChange,
+        modelSync.clear
+      )
       setDeleteTarget(undefined)
-    } catch (reason) {
       onChanged()
-      toast.add({
-        title: switchedId ? "已切换连接，但删除失败" : "删除连接失败",
-        description: errorMessage(reason),
-        type: "error",
-      })
-      setDeleteTarget(undefined)
     } finally {
       end(key)
     }
@@ -393,8 +283,6 @@ export function ConnectionManagerSheet({
       })),
     [accounts]
   )
-  const deleteTargetName = deleteTarget?.name ?? "这个连接"
-  const deleteTargetLabel = truncateDeleteName(deleteTargetName)
 
   return (
     <>
@@ -436,9 +324,9 @@ export function ConnectionManagerSheet({
                       批量管理
                     </Button>
                   </div>
-                  <ItemGroup>
+                  <ItemGroup className="gap-0! divide-y">
                     {accountRows.length === 0 && (
-                      <EmptyConnectionItem label="暂无 OpenAI 账号" />
+                      <EmptyConnectionItem label="暂无账号" />
                     )}
                     {accountRows.map(({ account, expired, deactivated }) => (
                       <ConnectionItem
@@ -446,8 +334,9 @@ export function ConnectionManagerSheet({
                         kind="account"
                         id={account.id}
                         name={accountTitle(account)}
-                        description={accountDescription(account)}
-                        details={<AccountConnectionDetails account={account} />}
+                        description={
+                          <AccountConnectionDetails account={account} />
+                        }
                         active={account.active}
                         canView={page === "providers"}
                         selected={
@@ -470,14 +359,7 @@ export function ConnectionManagerSheet({
                         }}
                         onActivate={() => void activate("account", account.id)}
                         onEdit={() => editAccount(account)}
-                        onDelete={() =>
-                          requestDelete({
-                            active: account.active,
-                            id: account.id,
-                            kind: "account",
-                            name: accountTitle(account),
-                          })
-                        }
+                        onDelete={() => requestDelete("account", account.id)}
                         moreActions={[
                           {
                             label: "刷新额度",
@@ -498,8 +380,7 @@ export function ConnectionManagerSheet({
                                 "login",
                                 account.id,
                                 () => refreshAccountLogin(account.id),
-                                "登录维护已完成",
-                                credentialMaintenanceMessage
+                                loginFeedback
                               ),
                           },
                         ]}
@@ -518,21 +399,21 @@ export function ConnectionManagerSheet({
                   >
                     API 服务
                   </h3>
-                  <ItemGroup>
+                  <ItemGroup className="gap-0! divide-y">
                     {providers.length === 0 && (
-                      <EmptyConnectionItem label="暂无 API 服务" />
+                      <EmptyConnectionItem label="暂无服务" />
                     )}
                     {providers.map((provider) => {
-                      const modelCount = effectiveModelCount(provider)
                       return (
                         <ConnectionItem
                           key={provider.id}
                           kind="provider"
                           id={provider.id}
                           name={provider.name}
-                          description={`${
-                            modelCount ? `${modelCount} 个模型` : "模型尚未同步"
-                          } · ${provider.baseUrl}`}
+                          description={modelSummary(
+                            provider,
+                            modelSync.status(provider)
+                          )}
                           active={provider.active}
                           canView={page === "providers"}
                           selected={
@@ -556,12 +437,7 @@ export function ConnectionManagerSheet({
                           }
                           onEdit={() => editProvider(provider)}
                           onDelete={() =>
-                            requestDelete({
-                              active: provider.active,
-                              id: provider.id,
-                              kind: "provider",
-                              name: provider.name,
-                            })
+                            requestDelete("provider", provider.id)
                           }
                           moreActions={[
                             {
@@ -572,18 +448,22 @@ export function ConnectionManagerSheet({
                                   "test",
                                   provider.id,
                                   () => testProviderConnection(provider.id),
-                                  "连接测试通过"
+                                  "模型列表接口可访问"
                                 ),
                             },
                             {
-                              label: "同步模型",
+                              label: modelSync.status(provider)?.error
+                                ? "重试同步模型"
+                                : "同步模型",
                               icon: Refresh01Icon,
                               onSelect: () =>
-                                void runAction(
-                                  "models",
-                                  provider.id,
-                                  () => syncProviderModels(provider.id),
-                                  "模型已同步"
+                                void run(
+                                  { action: "models", id: provider.id },
+                                  () => modelSync.sync(provider),
+                                  {
+                                    failure: "同步模型失败",
+                                    onSettled: onChanged,
+                                  }
                                 ),
                             },
                           ]}
@@ -612,8 +492,10 @@ export function ConnectionManagerSheet({
         open={providerEditorOpen}
         onOpenChange={setProviderEditorOpen}
         provider={providerDraft}
+        modelSync={modelSync.status(providerDraft)}
         onProviderChange={setProviderDraft}
         onSaved={(saved) => {
+          modelSync.saved(saved)
           latestSavedProviders.current.set(saved.id, saved)
           setProviderDraft(saved)
           setProviderEditorOpen(false)
@@ -630,35 +512,28 @@ export function ConnectionManagerSheet({
       >
         <AlertDialogContent aria-busy={pending?.action === "delete"}>
           <AlertDialogHeader>
-            <AlertDialogTitle
-              className="max-w-full min-w-0 truncate"
-              title={`删除“${deleteTargetName}”？`}
-            >
-              删除“{deleteTargetLabel}”？
+            <AlertDialogTitle>
+              删除{deleteTarget?.kind === "account" ? "账号" : "服务"}？
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTarget?.active &&
-                "这是当前连接。程序会先切换到其他可用连接，再执行删除。"}
-              此操作会移除本机保存的连接与凭据信息，无法撤销。
+              本机保存的连接与凭据将被删除，无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteTarget && <DeleteScope plan={deleteTarget} />}
+          {changed && <div role="alert">连接已变化，请取消后重新确认。</div>}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending?.action === "delete"}>
               取消
             </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              className="max-w-[min(16rem,100%)] min-w-0"
-              disabled={pending?.action === "delete"}
+              disabled={pending?.action === "delete" || !!changed}
               onClick={() => void deleteConnection()}
-              title={`删除“${deleteTargetName}”`}
             >
               {pending?.action === "delete" && (
                 <Spinner data-icon="inline-start" />
               )}
-              <span className="min-w-0 truncate">
-                删除“{deleteTargetLabel}”
-              </span>
+              确认删除
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -685,16 +560,12 @@ function ConnectionListSkeleton() {
         <Skeleton className="h-3 w-20" />
         {[0, 1].map((item) => (
           <div key={item} className="flex items-start gap-2 px-1 py-1.5">
-            <Skeleton className="size-6 shrink-0 rounded-full" />
             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
               <Skeleton className="h-3.5 w-32" />
               <Skeleton className="h-3 w-40" />
               <div className="grid grid-cols-2 gap-1.5">
                 {[0, 1].map((quota) => (
-                  <div
-                    key={quota}
-                    className="flex min-w-0 flex-col gap-1 rounded-lg border border-border/70 p-1.5"
-                  >
+                  <div key={quota} className="flex min-w-0 flex-col gap-1">
                     <Skeleton className="h-3 w-14" />
                     <Skeleton className="h-3 w-full" />
                   </div>
@@ -708,7 +579,6 @@ function ConnectionListSkeleton() {
         <Skeleton className="h-3 w-20" />
         {[0, 1].map((item) => (
           <div key={item} className="flex items-center gap-2 px-1 py-1.5">
-            <Skeleton className="size-6 rounded-full" />
             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
               <Skeleton className="h-3.5 w-24" />
               <Skeleton className="h-3 w-full" />

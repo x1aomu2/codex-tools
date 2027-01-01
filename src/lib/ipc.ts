@@ -8,6 +8,7 @@ import type {
   Dashboard,
   DeviceAuthPollResult,
   DeviceAuthorization,
+  ConnectionConfirmation,
   ModelUnlockResult,
   ModelUnlockStatus,
   OfficialAccountView,
@@ -26,6 +27,7 @@ import type {
   ResetCreditDetails,
   RepairResult,
   RepairScan,
+  SessionRepairPreview,
   RepriceResult,
   Session,
   SessionAction,
@@ -53,7 +55,10 @@ type CommandMap = {
     { provider: ProviderSaveInput },
     Provider
   >
-  connections_delete_provider: CommandSpec<{ id: string }, void>
+  connections_delete_provider: CommandSpec<
+    { id: string; confirmation?: ConnectionConfirmation },
+    void
+  >
   connections_import_cookie: CommandSpec<
     { name?: string; nameOffset?: number; accountId?: string; content: string },
     ProxyImportResult
@@ -63,7 +68,10 @@ type CommandMap = {
     { operationId: string },
     DeviceAuthPollResult
   >
-  connections_activate_account: CommandSpec<{ id: string }, RepairResult>
+  connections_activate_account: CommandSpec<
+    { id: string; confirmation?: ConnectionConfirmation },
+    RepairResult
+  >
   connections_refresh_login: CommandSpec<
     { id: string },
     CredentialMaintenanceResult
@@ -77,7 +85,10 @@ type CommandMap = {
     OfficialAccountView[]
   >
   connections_delete_account: CommandSpec<{ id: string }, void>
-  connections_delete_accounts: CommandSpec<{ ids: string[] }, void>
+  connections_delete_accounts: CommandSpec<
+    { ids: string[]; confirmation?: ConnectionConfirmation },
+    void
+  >
   connections_open_login_page: CommandSpec<undefined, void>
   connections_test_provider: CommandSpec<{ id: string }, ProviderTestResult>
   connections_list_models: CommandSpec<{ id: string }, string[]>
@@ -96,7 +107,10 @@ type CommandMap = {
     { accountId: string; creditId: string; idempotencyKey: string },
     ResetCreditConsumeResult
   >
-  connections_activate: CommandSpec<{ id: string }, RepairResult>
+  connections_activate: CommandSpec<
+    { id: string; confirmation?: ConnectionConfirmation },
+    RepairResult
+  >
   connections_activate_official: CommandSpec<undefined, RepairResult>
   settings_preview_activation: CommandSpec<undefined, ConfigPatchPreview>
   settings_apply_activation: CommandSpec<{ operationId: string }, void>
@@ -104,7 +118,14 @@ type CommandMap = {
   settings_unlock_models: CommandSpec<undefined, ModelUnlockResult>
   settings_launch_codex_debug: CommandSpec<undefined, ModelUnlockResult>
   sessions_scan: CommandSpec<undefined, RepairScan>
-  sessions_repair: CommandSpec<{ targetProvider: string }, RepairResult>
+  sessions_prepare_repair: CommandSpec<
+    { targetProvider: string },
+    SessionRepairPreview
+  >
+  sessions_repair: CommandSpec<
+    { targetProvider: string; scopeKey: string },
+    RepairResult
+  >
   sessions_sync_status: CommandSpec<{ threadIds: string[] }, SessionSyncStatus>
   sessions_prepare_delete: CommandSpec<
     { threadId: string },
@@ -184,6 +205,7 @@ export const commandInventory = defineCommandInventory([
   "settings_unlock_models",
   "settings_launch_codex_debug",
   "sessions_scan",
+  "sessions_prepare_repair",
   "sessions_repair",
   "sessions_sync_status",
   "sessions_prepare_delete",
@@ -221,8 +243,13 @@ export async function call<K extends Command>(
     return await invoke<CommandResult<K>>(command, args)
   } catch (error) {
     if (error instanceof Error) throw error
-    throw new Error(typeof error === "string" ? error : String(error), {
-      cause: error,
-    })
+    const message =
+      typeof error === "object" &&
+      error &&
+      "message" in error &&
+      typeof error.message === "string"
+        ? error.message
+        : String(error)
+    throw new Error(message, { cause: error })
   }
 }

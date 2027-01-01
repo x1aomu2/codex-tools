@@ -40,6 +40,11 @@ fn build_codex_user_agent(version: &str, os_name: &str, os_version: &str, arch: 
 }
 
 fn detected_codex_version() -> &'static str {
+    // Even --version initializes the installed CLI's CODEX_HOME/tmp.
+    // Unit tests use local HTTP fixtures and must never start that CLI.
+    if cfg!(test) {
+        return FALLBACK_CODEX_VERSION;
+    }
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
         .get_or_init(|| detect_codex_version().unwrap_or_else(|| FALLBACK_CODEX_VERSION.into()))
@@ -463,6 +468,7 @@ mod tests {
 
     #[test]
     fn user_agent_matches_codex_cli_shape() {
+        assert_eq!(detected_codex_version(), FALLBACK_CODEX_VERSION);
         assert_eq!(
             build_codex_user_agent("0.144.1", "Windows", "10.0.26100", "x86_64"),
             "codex_cli_rs/0.144.1 (Windows 10.0.26100; x86_64) unknown (codex_login; 0.144.1)"

@@ -18,6 +18,35 @@ mod platform;
 mod pricing;
 mod provider_http;
 mod provider_sync;
+#[cfg(test)]
+mod ipc_fixture {
+    use serde_json::Value;
+
+    pub fn cases() -> Value {
+        serde_json::from_str(include_str!("../../scripts/fixtures/ipc.json")).unwrap()
+    }
+
+    pub fn assert_keys(value: &impl serde::Serialize, key: &str) {
+        let data = serde_json::to_value(value).unwrap();
+        let mut keys: Vec<_> = data.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(serde_json::json!(keys), cases()[key]);
+    }
+
+    #[test]
+    fn app_path_serializes_unconfigured_state() {
+        let result = crate::models::CodexAppSetting {
+            configured: None,
+            configured_valid: false,
+            detected: None,
+        };
+        assert_keys(&result, "settingKeys");
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["configured"],
+            Value::Null
+        );
+    }
+}
 mod proxy_import;
 mod session_bridge;
 mod session_index;
@@ -312,6 +341,7 @@ pub fn run() {
             commands::model_unlock::settings_unlock_models,
             commands::model_unlock::settings_launch_codex_debug,
             commands::sessions::sessions_scan,
+            commands::sessions::sessions_prepare_repair,
             commands::sessions::sessions_repair,
             commands::sessions::sessions_list,
             commands::sessions::sessions_sync_status,
@@ -351,6 +381,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_isolates_default_account_database_and_temp_paths() {
+        let Some(root) = std::env::var_os("CODEXTOOLS_TEST_ROOT") else {
+            // Direct cargo test remains available for local development.
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        assert_eq!(codex::home(""), root.join("home"));
+        assert_eq!(storage::data_root(), root.join("data"));
+        assert_eq!(std::env::temp_dir(), root.join("tmp"));
+        for key in [
+            "CODEX_SQLITE_HOME",
+            "CODEX_BIN",
+            "CODEX_TOOLS_TEST_CODEX_CLI",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(std::env::var_os(key).is_none(), "inherited {key}");
+        }
+    }
 
     #[test]
     fn recreated_window_matches_the_declared_main_window() {

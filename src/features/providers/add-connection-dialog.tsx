@@ -1,11 +1,8 @@
 import { useRef, useState } from "react"
 import {
-  Add01Icon,
   Copy01Icon,
   ExternalLinkIcon,
   InformationCircleIcon,
-  Key01Icon,
-  Login03Icon,
 } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 
@@ -20,31 +17,33 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import {
-  Empty,
-  EmptyContent,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
 import { writeClipboardText } from "@/lib/clipboard"
 import { errorMessage } from "@/lib/format"
 import type { DeviceAuthorization, Provider } from "@/types"
 
-import { emptyProvider } from "./connection-utils"
+import {
+  connectionModes,
+  emptyProvider,
+  type AddConnectionMode,
+} from "./connection-utils"
 import { ProviderEditorForm } from "./provider-editor-dialog"
 
 const MAX_DISPLAY_NAME_LENGTH = 128
 const MAX_ACCOUNT_ID_LENGTH = 512
 const MAX_COOKIE_CREDENTIAL_LENGTH = 262_144
-
-export type AddConnectionMode = "browser" | "cookie" | "api"
 
 // Keep the source format and its account metadata when retrying a partial import.
 function remainingCookieDraft(content: string, skip: number) {
@@ -99,7 +98,7 @@ export function AddConnectionDialog({
   error?: string
   onProviderSaved: (provider: Provider) => void
   onStart: () => void
-  onOpenPage: () => void
+  onOpenPage: () => Promise<void>
   onCheck: () => void
   onImport: (
     name: string | undefined,
@@ -109,6 +108,7 @@ export function AddConnectionDialog({
   ) => Promise<number | undefined>
 }) {
   const [name, setName] = useState("")
+  const [openFailed, setOpenFailed] = useState<string>()
   const [accountId, setAccountId] = useState("")
   const [hasContent, setHasContent] = useState(false)
   const contentRef = useRef<HTMLTextAreaElement>(null)
@@ -139,233 +139,205 @@ export function AddConnectionDialog({
       }}
     >
       <DialogContent showCloseButton={!busy} aria-busy={busy}>
-        <DialogHeader>
+        <DialogHeader className="flex-row items-center gap-3">
           <DialogTitle>添加连接</DialogTitle>
+          <Select
+            items={connectionModes}
+            disabled={busy}
+            value={mode}
+            onValueChange={(value) => {
+              if (value && !busy && value !== mode) onModeChange(value)
+            }}
+          >
+            <SelectTrigger aria-label="连接方式" size="sm" className="min-w-36">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                {connectionModes.map(({ value, label }) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
         </DialogHeader>
 
-        <Tabs
-          className="min-h-0 gap-4"
-          value={mode}
-          onValueChange={(value) => {
-            if (!busy) onModeChange(value as AddConnectionMode)
-          }}
-        >
-          <TabsList className="grid w-full shrink-0 grid-cols-3">
-            <TabsTrigger value="browser" disabled={busy}>
-              <HugeiconsIcon icon={Login03Icon} data-icon="inline-start" />
-              官方授权
-            </TabsTrigger>
-            <TabsTrigger value="cookie" disabled={busy}>
-              <HugeiconsIcon icon={Key01Icon} data-icon="inline-start" />
-              Cookie 导入
-            </TabsTrigger>
-            <TabsTrigger value="api" disabled={busy}>
-              <HugeiconsIcon icon={Add01Icon} data-icon="inline-start" />
-              API 服务
-            </TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="browser" className="flex min-h-0 flex-col gap-4">
-            <DialogBody className="gap-3">
-              {error && (
-                <Alert variant="destructive">
-                  <HugeiconsIcon icon={InformationCircleIcon} />
-                  <AlertTitle>无法完成登录</AlertTitle>
-                  <AlertDescription>{error}</AlertDescription>
-                </Alert>
-              )}
-              {authorization ? (
-                <Alert>
-                  <HugeiconsIcon icon={Login03Icon} />
-                  <AlertTitle className="flex flex-wrap items-center gap-2">
-                    授权码：
-                    <code className="font-mono font-semibold">
-                      {authorization.userCode}
-                    </code>
+        {mode === "browser" && (authorization || error) && (
+          <DialogBody className="gap-3">
+            {error && (
+              <Alert variant="destructive">
+                <HugeiconsIcon icon={InformationCircleIcon} />
+                <AlertTitle>
+                  {authorization ? "授权检查暂时中断" : "无法完成登录"}
+                </AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+            {authorization && (
+              <Alert>
+                <AlertTitle className="flex flex-wrap items-center gap-2">
+                  授权码：
+                  <code className="font-mono font-semibold select-all">
+                    {authorization.userCode}
+                  </code>
+                  {!error && (
                     <Badge variant="outline">
                       <Spinner data-icon="inline-start" />
                       等待授权
                     </Badge>
-                  </AlertTitle>
-                  <AlertDescription>
-                    请在 OpenAI 授权页面输入此代码。
-                  </AlertDescription>
-                </Alert>
-              ) : (
-                <Empty className="min-h-24 bg-muted">
-                  <EmptyHeader>
-                    {starting ? (
-                      <>
-                        <EmptyMedia variant="icon">
-                          <Spinner />
-                        </EmptyMedia>
-                        <EmptyTitle>正在获取授权码…</EmptyTitle>
-                      </>
-                    ) : (
-                      <>
-                        <EmptyMedia variant="icon">
-                          <HugeiconsIcon icon={Login03Icon} />
-                        </EmptyMedia>
-                        <EmptyTitle>使用 OpenAI 官方设备授权</EmptyTitle>
-                      </>
-                    )}
-                  </EmptyHeader>
-                  {!starting && (
-                    <EmptyContent>
-                      <Button type="button" disabled={busy} onClick={onStart}>
-                        <HugeiconsIcon
-                          icon={Login03Icon}
-                          data-icon="inline-start"
-                        />
-                        获取授权码
-                      </Button>
-                    </EmptyContent>
                   )}
-                </Empty>
-              )}
+                </AlertTitle>
+                {openFailed === authorization.operationId && (
+                  <AlertDescription className="min-w-0">
+                    无法打开网页，请在浏览器访问
+                    <span className="block [overflow-wrap:anywhere] select-all">
+                      {authorization.verificationUri}
+                    </span>
+                  </AlertDescription>
+                )}
+              </Alert>
+            )}
 
-              {authorization && (
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void copyAuthorizationCode()}
-                  >
-                    <HugeiconsIcon icon={Copy01Icon} data-icon="inline-start" />
-                    复制授权码
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onOpenPage}
-                  >
-                    <HugeiconsIcon
-                      icon={ExternalLinkIcon}
-                      data-icon="inline-start"
-                    />
-                    打开授权页面
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={busy}
-                    onClick={onCheck}
-                  >
-                    {polling && <Spinner data-icon="inline-start" />}
-                    检查授权结果
-                  </Button>
-                </div>
-              )}
-            </DialogBody>
-          </TabsContent>
+            {authorization && (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void copyAuthorizationCode()}
+                >
+                  <HugeiconsIcon icon={Copy01Icon} data-icon="inline-start" />
+                  复制授权码
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    void onOpenPage().then(
+                      () => setOpenFailed(undefined),
+                      () => setOpenFailed(authorization.operationId)
+                    )
+                  }
+                >
+                  <HugeiconsIcon
+                    icon={ExternalLinkIcon}
+                    data-icon="inline-start"
+                  />
+                  前往 OpenAI 输入授权码
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy}
+                  onClick={onCheck}
+                >
+                  {polling && <Spinner data-icon="inline-start" />}
+                  检查授权结果
+                </Button>
+              </div>
+            )}
+          </DialogBody>
+        )}
 
-          <TabsContent
-            value="cookie"
-            keepMounted
-            className="flex min-h-0 flex-col [&[hidden]]:hidden"
-          >
-            <DialogBody>
-              {error && (
-                <Alert variant="destructive">
-                  <HugeiconsIcon icon={InformationCircleIcon} />
-                  <AlertTitle>无法完成登录</AlertTitle>
-                  <AlertDescription>{error}</AlertDescription>
-                </Alert>
-              )}
-              <FieldGroup>
-                <Field data-disabled={busy}>
-                  <FieldLabel htmlFor="cookie-account-name">
-                    显示名称（可选）
-                  </FieldLabel>
-                  <Input
-                    id="cookie-account-name"
-                    disabled={busy}
-                    maxLength={MAX_DISPLAY_NAME_LENGTH}
-                    placeholder="例如：工作账号"
-                    value={name}
-                    onChange={(event) => {
-                      retryNameOffset.current = 0
-                      setName(event.target.value)
-                    }}
-                  />
-                </Field>
-                <Field data-disabled={busy}>
-                  <FieldLabel htmlFor="cookie-account-id">
-                    ChatGPT Account ID（可选）
-                  </FieldLabel>
-                  <Input
-                    id="cookie-account-id"
-                    autoComplete="off"
-                    disabled={busy}
-                    maxLength={MAX_ACCOUNT_ID_LENGTH}
-                    placeholder="团队账号可填写；个人账号通常留空"
-                    value={accountId}
-                    onChange={(event) => setAccountId(event.target.value)}
-                  />
-                </Field>
-                <Field data-disabled={busy}>
-                  <FieldLabel htmlFor="cookie-account-content">
-                    Cookie 登录数据
-                  </FieldLabel>
-                  <Textarea
-                    ref={contentRef}
-                    id="cookie-account-content"
-                    autoCapitalize="none"
-                    className="field-sizing-fixed h-28 max-h-28 min-h-28 max-w-full resize-none overflow-y-auto font-mono text-xs break-all"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    data-1p-ignore
-                    data-lpignore="true"
-                    disabled={busy}
-                    spellCheck={false}
-                    wrap="soft"
-                    maxLength={MAX_COOKIE_CREDENTIAL_LENGTH}
-                    placeholder={
-                      "粘贴 Refresh Token、Access Token，或账号工具导出的 JSON"
-                    }
-                    onPaste={({ currentTarget, clipboardData }) => {
-                      if (
-                        retryNameOffset.current &&
-                        currentTarget.selectionStart === 0 &&
-                        currentTarget.selectionEnd ===
-                          currentTarget.value.length &&
-                        clipboardData.getData("text/plain")
-                      ) {
-                        retryNameOffset.current = 0
-                      }
-                    }}
-                    onInput={({ currentTarget, nativeEvent }) => {
-                      const value = currentTarget.value
-                      const hasText = /\S/.test(value)
-                      // The app's edit menu sends an input event after pasting.
-                      const replacedDraft =
-                        nativeEvent instanceof InputEvent &&
-                        nativeEvent.inputType === "insertFromPaste" &&
-                        nativeEvent.data?.replace(/\r\n?/g, "\n") === value
-                      if (!hasText || replacedDraft) retryNameOffset.current = 0
-                      setHasContent(hasText)
-                    }}
-                  />
-                </Field>
-              </FieldGroup>
-            </DialogBody>
-          </TabsContent>
-          <TabsContent
-            value="api"
-            keepMounted
-            className="flex min-h-0 flex-col gap-4 [&[hidden]]:hidden"
-          >
-            <ProviderEditorForm
-              provider={provider}
-              onProviderChange={setProvider}
-              onSavingChange={setSaving}
-              onCancel={() => onOpenChange(false)}
-              onSaved={onProviderSaved}
-            />
-          </TabsContent>
-        </Tabs>
+        <DialogBody hidden={mode !== "cookie"} className="[&[hidden]]:hidden">
+          {mode === "cookie" && error && (
+            <Alert variant="destructive">
+              <HugeiconsIcon icon={InformationCircleIcon} />
+              <AlertTitle>导入未完成</AlertTitle>
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          <FieldGroup className="grid grid-cols-[2fr_3fr] gap-3 max-[430px]:grid-cols-1">
+            <Field data-disabled={busy}>
+              <FieldLabel htmlFor="cookie-account-name">
+                显示名称（可选）
+              </FieldLabel>
+              <Input
+                id="cookie-account-name"
+                disabled={busy}
+                maxLength={MAX_DISPLAY_NAME_LENGTH}
+                placeholder="例如：工作账号"
+                value={name}
+                onChange={(event) => {
+                  retryNameOffset.current = 0
+                  setName(event.target.value)
+                }}
+              />
+            </Field>
+            <Field data-disabled={busy}>
+              <FieldLabel htmlFor="cookie-account-id">
+                ChatGPT Account ID（可选）
+              </FieldLabel>
+              <Input
+                id="cookie-account-id"
+                autoComplete="off"
+                disabled={busy}
+                maxLength={MAX_ACCOUNT_ID_LENGTH}
+                placeholder="个人账号通常留空"
+                value={accountId}
+                onChange={(event) => setAccountId(event.target.value)}
+              />
+            </Field>
+            <Field data-disabled={busy} className="col-span-full">
+              <FieldLabel htmlFor="cookie-account-content">
+                Cookie 登录数据
+              </FieldLabel>
+              <Textarea
+                ref={contentRef}
+                id="cookie-account-content"
+                autoCapitalize="none"
+                className="field-sizing-fixed h-28 max-h-28 min-h-28 max-w-full resize-none overflow-y-auto font-mono text-xs break-all"
+                autoComplete="off"
+                autoCorrect="off"
+                data-1p-ignore
+                data-lpignore="true"
+                disabled={busy}
+                spellCheck={false}
+                wrap="soft"
+                maxLength={MAX_COOKIE_CREDENTIAL_LENGTH}
+                placeholder={
+                  "粘贴 Refresh Token、Access Token，或账号工具导出的 JSON"
+                }
+                onPaste={({ currentTarget, clipboardData }) => {
+                  if (
+                    retryNameOffset.current &&
+                    currentTarget.selectionStart === 0 &&
+                    currentTarget.selectionEnd === currentTarget.value.length &&
+                    clipboardData.getData("text/plain")
+                  ) {
+                    retryNameOffset.current = 0
+                  }
+                }}
+                onInput={({ currentTarget, nativeEvent }) => {
+                  const value = currentTarget.value
+                  const hasText = /\S/.test(value)
+                  // The app's edit menu sends an input event after pasting.
+                  const replacedDraft =
+                    nativeEvent instanceof InputEvent &&
+                    nativeEvent.inputType === "insertFromPaste" &&
+                    nativeEvent.data?.replace(/\r\n?/g, "\n") === value
+                  if (!hasText || replacedDraft) retryNameOffset.current = 0
+                  setHasContent(hasText)
+                }}
+              />
+            </Field>
+          </FieldGroup>
+        </DialogBody>
+        <div
+          hidden={mode !== "api"}
+          className="flex min-h-0 flex-col gap-4 [&[hidden]]:hidden"
+        >
+          <ProviderEditorForm
+            provider={provider}
+            onProviderChange={setProvider}
+            onSavingChange={setSaving}
+            onCancel={() => onOpenChange(false)}
+            onSaved={onProviderSaved}
+          />
+        </div>
 
         {mode !== "api" && (
           <DialogFooter>
@@ -377,6 +349,12 @@ export function AddConnectionDialog({
             >
               取消
             </Button>
+            {mode === "browser" && !authorization && (
+              <Button type="button" disabled={busy} onClick={onStart}>
+                {starting && <Spinner data-icon="inline-start" />}
+                {starting ? "正在获取授权码…" : "获取授权码"}
+              </Button>
+            )}
             {mode === "cookie" && (
               <Button
                 type="button"
@@ -404,11 +382,7 @@ export function AddConnectionDialog({
                   }
                 }}
               >
-                {importing ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <HugeiconsIcon icon={Key01Icon} data-icon="inline-start" />
-                )}
+                {importing && <Spinner data-icon="inline-start" />}
                 {importing ? "正在验证并导入…" : "导入 Cookie 数据"}
               </Button>
             )}

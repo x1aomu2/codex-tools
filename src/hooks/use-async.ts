@@ -17,6 +17,11 @@ export function useAsync<T>(
 ) {
   const [data, setData] = useState<T>()
   const [error, setError] = useState<string>()
+  // Compare the request identity during render, before the next effect runs.
+  const [settled, setSettled] = useState<{
+    fetcher: typeof fetcher
+    reloadKey: unknown
+  }>()
   const requestGate = options?.requestGate
   const clearOnLoad = options?.clearOnLoad
   const notifySuccess = useEffectEvent((next: T) => {
@@ -40,6 +45,7 @@ export function useAsync<T>(
           (request !== undefined && !requestGate?.isCurrent(request))
         )
           return
+        setSettled({ fetcher, reloadKey })
         setData(next)
         setError(undefined)
         notifySuccess(next)
@@ -51,6 +57,7 @@ export function useAsync<T>(
         )
           return
         const message = errorMessage(reason)
+        setSettled({ fetcher, reloadKey })
         setError(message)
         notifyError(message)
       })
@@ -79,5 +86,7 @@ export function useAsync<T>(
     setError(undefined)
   }, [])
 
-  return { data, error, mutate, clear }
+  const pending =
+    settled?.fetcher !== fetcher || !Object.is(settled.reloadKey, reloadKey)
+  return { data, error, mutate, clear, pending }
 }

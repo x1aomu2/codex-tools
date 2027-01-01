@@ -39,13 +39,15 @@ import { toast } from "@/components/ui/toast"
 import { useAsyncAction } from "@/hooks/use-async-action"
 import { errorMessage } from "@/lib/format"
 import { call } from "@/lib/ipc"
-import type { OfficialAccountView, Provider, RepairResult } from "@/types"
-
+import type { OfficialAccountView, Provider } from "@/types"
 import {
-  buildFallbackCandidates,
-  repairWarning,
-  switchActiveConnection,
-} from "./connection-utils"
+  deletionPlan,
+  deleteConfirmed,
+  sameDeletion,
+  type DeletePlan,
+} from "./connection-deletion"
+import { DeleteScope } from "./delete-scope"
+import { useModelSync } from "./connection-actions"
 
 const MAX_REMARK_LENGTH = 200
 
@@ -88,25 +90,29 @@ const AccountRow = memo(function AccountRow({
       </TableCell>
       <TableCell>
         <div className="max-w-52">
-          <div className="truncate font-medium">{account.name}</div>
-          <div className="truncate text-xs text-muted-foreground">
-            {account.email || account.accountId}
+          <div className="truncate font-medium" title={account.name}>
+            {account.name}
           </div>
+          {[...new Set([account.email, account.accountId])]
+            .filter((value) => value && value.trim() !== account.name.trim())
+            .map((value) => (
+              <div
+                key={value}
+                title={value}
+                className="truncate text-xs text-muted-foreground"
+              >
+                {value}
+              </div>
+            ))}
         </div>
       </TableCell>
-      <TableCell>
-        {account.active ? (
-          <Badge>当前账号</Badge>
-        ) : (
-          <Badge variant="outline">已保存</Badge>
-        )}
-      </TableCell>
+      <TableCell>{account.active && <Badge>当前账号</Badge>}</TableCell>
       <TableCell>
         <Input
           aria-label={`${account.name}的账号备注`}
           disabled={frozen}
           maxLength={MAX_REMARK_LENGTH}
-          placeholder="未设置备注"
+          placeholder={account.remark ? account.name : "未设置备注"}
           value={remark}
           onChange={(event) => onRemarkChange(account.id, event.target.value)}
         />
@@ -125,9 +131,11 @@ export function AccountManagerDialog({
   onSelectedIdChange,
   onRefresh,
 }: AccountManagerDialogProps) {
+  const modelSync = useModelSync()
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [confirmation, setConfirmation] = useState<DeletePlan>()
+  const deleteOpen = !!confirmation
   const wasOpenRef = useRef(false)
   const {
     busy,
@@ -175,7 +183,14 @@ export function AccountManagerDialog({
   const selectedCount = selectedAccounts.length
   const allSelected = accounts.length > 0 && selectedCount === accounts.length
   const someSelected = selectedCount > 0 && !allSelected
-  const activeSelected = selectedAccounts.some((account) => account.active)
+  const currentPlan = confirmation
+    ? deletionPlan(
+        { officialAccounts: accounts, providers },
+        "account",
+        selectedIds
+      )
+    : undefined
+  const changed = confirmation && !sameDeletion(confirmation, currentPlan)
   const changedUpdates = useMemo(
     () =>
       accounts.flatMap((account) => {
@@ -187,7 +202,7 @@ export function AccountManagerDialog({
   const frozen = Boolean(busy)
 
   const close = () => {
-    setDeleteOpen(false)
+    setConfirmation(undefined)
     setSelectedIds(new Set())
     wasOpenRef.current = false
     onOpenChange(false)
@@ -196,7 +211,7 @@ export function AccountManagerDialog({
   const requestOpenChange = (nextOpen: boolean) => {
     if (!nextOpen && frozen) return
     if (!nextOpen) {
-      setDeleteOpen(false)
+      setConfirmation(undefined)
       setSelectedIds(new Set())
       wasOpenRef.current = false
     }
@@ -224,20 +239,22 @@ export function AccountManagerDialog({
     [busy]
   )
 
-  const fallbackCandidates = () =>
-    buildFallbackCandidates(accounts, providers, selectedIds)
-
   const requestDelete = () => {
     if (!selectedCount || busy) return
     if (changedUpdates.length > 0) {
       toast.add({
         title: "请先保存账号备注",
-        description: "保存备注后即可继续删除所选账号。",
         type: "error",
       })
       return
     }
-    if (activeSelected && fallbackCandidates().length === 0) {
+    const plan = deletionPlan(
+      { officialAccounts: accounts, providers },
+      "account",
+      selectedIds
+    )
+    if (!plan) return
+    if (plan.targets.some((t) => t.active) && !plan.fallbacks.length) {
       toast.add({
         title: "无法删除所选账号",
         description: "至少保留一个可用连接后，才能删除这些账号。",
@@ -245,7 +262,7 @@ export function AccountManagerDialog({
       })
       return
     }
-    setDeleteOpen(true)
+    setConfirmation(plan)
   }
 
   const saveRemarks = async () => {
@@ -268,72 +285,23 @@ export function AccountManagerDialog({
   }
 
   const deleteAccounts = async () => {
-    if (!selectedCount || !beginBusy("deleting")) return
-    const ids = selectedAccounts.map((account) => account.id)
-    const deletingIds = new Set(ids)
-    let switchedId: string | undefined
-    let switchRepair: RepairResult | undefined
-    let lastSwitchError: unknown
-
+    if (
+      !confirmation ||
+      changed ||
+      changedUpdates.length ||
+      !beginBusy("deleting")
+    )
+      return
     try {
-      if (activeSelected) {
-        const switchResult = await switchActiveConnection(fallbackCandidates())
-        switchedId = switchResult.switchedId
-        switchRepair = switchResult.repair
-        lastSwitchError = switchResult.error
-
-        if (!switchedId) {
-          onRefresh()
-          toast.add({
-            title: "无法切换连接，未删除账号",
-            description: lastSwitchError
-              ? `其余连接均无法启用：${errorMessage(lastSwitchError)}`
-              : "至少保留一个可用连接后，才能删除当前账号。",
-            type: "error",
-          })
-          return
-        }
-      }
-
-      await call("connections_delete_accounts", { ids })
-
-      if (!selectedId || deletingIds.has(selectedId)) {
-        const remainingAccounts = accounts.filter(
-          (account) => !deletingIds.has(account.id)
-        )
-        const nextId =
-          switchedId ??
-          remainingAccounts.find((account) => account.active)?.id ??
-          providers.find((provider) => provider.active)?.id ??
-          remainingAccounts[0]?.id ??
-          providers[0]?.id ??
-          ""
-        onSelectedIdChange(nextId)
-      }
-
-      toast.add({
-        title: `已删除 ${ids.length} 个账号`,
-        description: switchRepair ? repairWarning(switchRepair) : undefined,
-        type: "success",
-      })
+      const deleted = await deleteConfirmed(
+        confirmation,
+        selectedId,
+        onSelectedIdChange,
+        modelSync.clear
+      )
+      setConfirmation(undefined)
       onRefresh()
-      close()
-    } catch (reason) {
-      onRefresh()
-      if (switchedId) {
-        toast.add({
-          title: "已切换连接，但删除账号失败",
-          description: errorMessage(reason),
-          type: "error",
-        })
-      } else {
-        toast.add({
-          title: "批量删除账号失败",
-          description: errorMessage(reason),
-          type: "error",
-        })
-      }
-      setDeleteOpen(false)
+      if (deleted) close()
     } finally {
       endBusy("deleting")
     }
@@ -353,7 +321,7 @@ export function AccountManagerDialog({
           </DialogHeader>
 
           <DialogBody>
-            <div className="rounded-2xl border">
+            <div className="rounded-lg border">
               <Table>
                 <TableCaption className="sr-only">
                   OpenAI 账号、当前连接状态与本机备注
@@ -435,23 +403,27 @@ export function AccountManagerDialog({
         open={deleteOpen}
         onOpenChange={(nextOpen) => {
           if (!nextOpen && busy) return
-          setDeleteOpen(nextOpen)
+          if (!nextOpen) setConfirmation(undefined)
         }}
       >
         <AlertDialogContent aria-busy={busy === "deleting"}>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除 {selectedCount} 个账号？</AlertDialogTitle>
+            <AlertDialogTitle>
+              删除 {confirmation?.targets.length} 个账号？
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              {activeSelected &&
-                "所选包含当前账号。程序会先切换到其他可用连接，再删除所选账号。"}
-              此操作会移除所选账号在本机保存的登录信息，无法撤销。
+              本机保存的登录信息将被删除，无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirmation && <DeleteScope plan={confirmation} />}
+          {(changed || changedUpdates.length > 0) && (
+            <div role="alert">删除范围或备注已变化，请取消后重新确认。</div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={frozen}>取消</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={frozen}
+              disabled={frozen || !!changed || changedUpdates.length > 0}
               aria-busy={busy === "deleting"}
               onClick={() => void deleteAccounts()}
             >

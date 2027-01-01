@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react"
+import { Autocomplete } from "@base-ui/react/autocomplete"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -11,14 +12,16 @@ import {
 } from "@/components/ui/dialog"
 import {
   Field,
-  FieldContent,
-  FieldDescription,
   FieldGroup,
   FieldLabel,
   FieldLegend,
   FieldSet,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import {
+  floatingSurfaceStyles,
+  floatingMotionStyles,
+} from "@/components/ui/overlay-styles"
 import {
   Select,
   SelectContent,
@@ -33,10 +36,12 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toast } from "@/components/ui/toast"
 import { errorMessage, formatRange } from "@/lib/format"
 import { call } from "@/lib/ipc"
+import { cn } from "@/lib/utils"
 import type { BillingMode, PricingRule, Provider, UsageRange } from "@/types"
 
 import {
   findEquivalentPricingRule,
+  pricingSummary,
   pricingScopeForSource,
   pricingSourceFromValue,
   pricingSourceOptions,
@@ -50,6 +55,7 @@ export function PricingEditor({
   providers,
   rules,
   editingRule,
+  rulesUnavailable = false,
   onOpenChange,
   onSaved,
 }: {
@@ -59,6 +65,7 @@ export function PricingEditor({
   providers: Provider[]
   rules: PricingRule[]
   editingRule?: PricingRule
+  rulesUnavailable?: boolean
   onOpenChange: (open: boolean) => void
   onSaved: () => void
 }) {
@@ -103,29 +110,56 @@ export function PricingEditor({
     [providers]
   )
 
-  const save = async () => {
-    if (!scope || !normalizedPattern || saving.current) return
+  const conflict = Boolean(
+    editingRule && existing && existing.id !== editingRule.id
+  )
+  const replacing = !editingRule && existing
+  const stale =
+    editingRule &&
+    !rules.some(
+      (r) =>
+        r.id === editingRule.id &&
+        r.version === editingRule.version &&
+        r.updatedAtMs === editingRule.updatedAtMs
+    )
+  const draft = scope
+    ? ({
+        id: editingRule?.id ?? existing?.id ?? "",
+        version: editingRule?.version ?? existing?.version ?? 1,
+        active: true,
+        ...scope,
+        modelPattern: normalizedPattern,
+        matchKind: "exact",
+        billingMode,
+        inputUsdPerMillion:
+          billingMode === "token" ? input.trim() || undefined : undefined,
+        cachedReadUsdPerMillion:
+          billingMode === "token" ? cachedRead.trim() || undefined : undefined,
+        cacheWriteUsdPerMillion:
+          billingMode === "token" ? cacheWrite.trim() || undefined : undefined,
+        outputUsdPerMillion:
+          billingMode === "token" ? output.trim() || undefined : undefined,
+        requestFeeUsd: editingRule?.requestFeeUsd ?? existing?.requestFeeUsd,
+        cacheWriteIncludedInInput: cacheWriteIncluded,
+        effectiveFromMs,
+        createdAtMs: editingRule?.createdAtMs ?? existing?.createdAtMs ?? 0,
+        updatedAtMs: 0,
+      } satisfies PricingRule)
+    : undefined
+  const save = async (now: number) => {
+    if (
+      rulesUnavailable ||
+      !draft ||
+      !normalizedPattern ||
+      saving.current ||
+      conflict ||
+      stale
+    )
+      return
     saving.current = true
     setBusy(true)
-    const now = Date.now()
-    const rule: PricingRule = {
-      id: editingRule?.id ?? existing?.id ?? "",
-      version: editingRule?.version ?? existing?.version ?? 1,
-      active: true,
-      ...scope,
-      modelPattern: normalizedPattern,
-      matchKind: "exact",
-      billingMode,
-      inputUsdPerMillion:
-        billingMode === "token" ? input.trim() || undefined : undefined,
-      cachedReadUsdPerMillion:
-        billingMode === "token" ? cachedRead.trim() || undefined : undefined,
-      cacheWriteUsdPerMillion:
-        billingMode === "token" ? cacheWrite.trim() || undefined : undefined,
-      outputUsdPerMillion:
-        billingMode === "token" ? output.trim() || undefined : undefined,
-      cacheWriteIncludedInInput: cacheWriteIncluded,
-      effectiveFromMs,
+    const rule = {
+      ...draft,
       createdAtMs: editingRule?.createdAtMs ?? existing?.createdAtMs ?? now,
       updatedAtMs: now,
     }
@@ -133,7 +167,10 @@ export function PricingEditor({
       await call("usage_save_pricing_rule", { input: rule })
       try {
         await call("usage_reprice", { range })
-        toast.add({ title: "价格规则已保存", type: "success" })
+        toast.add({
+          title: replacing ? "价格规则已更新并重算" : "价格规则已保存并重算",
+          type: "success",
+        })
       } catch (reason) {
         toast.add({
           title: "价格规则已保存，但重新计价失败",
@@ -144,7 +181,7 @@ export function PricingEditor({
       onSaved()
     } catch (reason) {
       toast.add({
-        title: "保存失败",
+        title: "保存价格规则失败",
         description: errorMessage(reason),
         type: "error",
       })
@@ -165,7 +202,11 @@ export function PricingEditor({
       <DialogContent showCloseButton={!busy} aria-busy={busy}>
         <DialogHeader>
           <DialogTitle>
-            {editingRule ? "编辑价格规则" : "添加价格规则"}
+            {editingRule
+              ? "编辑价格规则"
+              : replacing
+                ? "更新价格规则"
+                : "添加价格规则"}
           </DialogTitle>
         </DialogHeader>
         <DialogBody>
@@ -193,40 +234,50 @@ export function PricingEditor({
             </Field>
             <Field>
               <FieldLabel htmlFor="price-model">模型</FieldLabel>
-              {modelOptions.length > 0 && (
-                <Select
-                  value={modelOptions.includes(pattern) ? pattern : ""}
-                  onValueChange={(value) => {
-                    if (value) setPattern(value)
-                  }}
-                >
-                  <SelectTrigger
-                    className="w-full"
-                    aria-label="从已使用模型中选择"
-                  >
-                    <SelectValue placeholder="从已使用模型中选择" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {modelOptions.map((model) => (
-                        <SelectItem key={model} value={model}>
-                          {model}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              )}
-              <Input
-                id="price-model"
+              <Autocomplete.Root
+                items={modelOptions}
+                openOnInputClick={modelOptions.length > 0}
                 value={pattern}
-                placeholder="也可以手动输入，例如 gpt-5.6"
-                onChange={(e) => setPattern(e.target.value)}
-              />
+                onValueChange={setPattern}
+              >
+                <Autocomplete.Input
+                  id="price-model"
+                  render={<Input />}
+                  placeholder={
+                    modelOptions.length ? "选择或输入模型 ID" : "输入模型 ID"
+                  }
+                />
+                {modelOptions.length > 0 && (
+                  <Autocomplete.Portal>
+                    <Autocomplete.Positioner sideOffset={4} className="z-50">
+                      <Autocomplete.Popup
+                        className={cn(
+                          floatingSurfaceStyles,
+                          floatingMotionStyles,
+                          "max-h-[min(14rem,var(--available-height))] w-(--anchor-width) overflow-y-auto rounded-lg p-1 data-empty:hidden"
+                        )}
+                      >
+                        <Autocomplete.List>
+                          {(model: string) => (
+                            <Autocomplete.Item
+                              key={model}
+                              value={model}
+                              className="cursor-pointer rounded-md px-2 py-1.5 text-sm wrap-anywhere data-highlighted:bg-muted"
+                            >
+                              {model}
+                            </Autocomplete.Item>
+                          )}
+                        </Autocomplete.List>
+                      </Autocomplete.Popup>
+                    </Autocomplete.Positioner>
+                  </Autocomplete.Portal>
+                )}
+              </Autocomplete.Root>
             </Field>
             <Field>
-              <FieldLabel>计费方式</FieldLabel>
+              <FieldLabel id="price-billing-label">计费方式</FieldLabel>
               <ToggleGroup
+                aria-labelledby="price-billing-label"
                 variant="outline"
                 spacing={0}
                 className="w-full"
@@ -296,14 +347,9 @@ export function PricingEditor({
             )}
             {billingMode === "token" && (
               <Field orientation="horizontal" className="pr-3">
-                <FieldContent className="min-w-0">
-                  <FieldLabel htmlFor="price-cache-write-included">
-                    输入总量包含缓存写入
-                  </FieldLabel>
-                  <FieldDescription>
-                    开启后，普通输入计费会扣除缓存读取和缓存写入 Token。
-                  </FieldDescription>
-                </FieldContent>
+                <FieldLabel htmlFor="price-cache-write-included">
+                  从普通输入中扣除缓存写入
+                </FieldLabel>
                 <Switch
                   id="price-cache-write-included"
                   disabled={busy}
@@ -311,6 +357,29 @@ export function PricingEditor({
                   onCheckedChange={setCacheWriteIncluded}
                 />
               </Field>
+            )}
+            {editingRule?.requestFeeUsd && billingMode === "token" && (
+              <div className="text-sm">
+                每次请求 ${editingRule.requestFeeUsd}
+              </div>
+            )}
+            {replacing && draft && (
+              <dl
+                className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs [overflow-wrap:anywhere]"
+                aria-live="polite"
+              >
+                <dt>原价格</dt>
+                <dd>{pricingSummary(replacing, true)}</dd>
+                <dt>新价格</dt>
+                <dd>{pricingSummary(draft, true)}</dd>
+              </dl>
+            )}
+            {(conflict || stale) && (
+              <p role="alert" className="text-sm text-destructive">
+                {stale
+                  ? "原规则已变化，请重新打开。"
+                  : "该来源和模型已有规则，请直接编辑已有规则。"}
+              </p>
             )}
             <div className="grid grid-cols-2 gap-3 text-xs">
               <Field>
@@ -337,10 +406,18 @@ export function PricingEditor({
             取消
           </Button>
           <Button
-            disabled={busy || !normalizedPattern || !scope}
-            onClick={() => void save()}
+            disabled={
+              rulesUnavailable ||
+              busy ||
+              !normalizedPattern ||
+              !scope ||
+              conflict ||
+              Boolean(stale)
+            }
+            onClick={() => void save(Date.now())}
           >
-            {busy && <Spinner data-icon="inline-start" />}保存并重算
+            {busy && <Spinner data-icon="inline-start" />}
+            {replacing ? "更新并重算" : "保存并重算"}
           </Button>
         </DialogFooter>
       </DialogContent>

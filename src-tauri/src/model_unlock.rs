@@ -291,6 +291,39 @@ pub(crate) fn write_model_catalog(
     Ok(format!("{MODEL_CATALOG_DIR}/{MODEL_CATALOG_FILE}"))
 }
 
+fn empty_catalog_message(active_kind: ActiveKind, running: bool) -> &'static str {
+    match active_kind {
+        ActiveKind::Official => "官方账号的可用模型由订阅决定，无需解锁。",
+        ActiveKind::None => "请在“连接”中添加 API 服务并设为当前连接。",
+        ActiveKind::Provider if running => {
+            "当前服务没有可用模型。请先保存工作并完全退出 Codex，再到“连接”中为当前服务点击“同步模型”。"
+        }
+        ActiveKind::Provider => "当前服务没有可用模型，请在“连接”中为当前服务点击“同步模型”。",
+    }
+}
+
+fn model_state(
+    kind: ActiveKind,
+    empty: bool,
+    injected: bool,
+    state: Option<&str>,
+    matches_catalog: bool,
+) -> &'static str {
+    if matches!(kind, ActiveKind::Official) {
+        return "official";
+    }
+    if empty || state == Some("no_models") {
+        return "empty";
+    }
+    if !injected {
+        return "idle";
+    }
+    match state {
+        Some("active") if matches_catalog => "active",
+        Some("waiting_for_client" | "waiting_for_selector" | "waiting_for_result") => "waiting",
+        _ => "unconfirmed",
+    }
+}
 /// 查询解锁状态：Codex 是否安装/运行、是否有可注入的调试端口、
 /// 解锁脚本是否已生效，以及当前目录包含哪些模型。
 pub(crate) async fn status(store: &Store) -> Result<ModelUnlockStatus, AppError> {
@@ -306,29 +339,20 @@ pub(crate) async fn status(store: &Store) -> Result<ModelUnlockStatus, AppError>
     let configured = store.codex_app_setting()?;
     let app_found = platform::codex_app_found(configured.as_deref());
     let app_running = platform::codex_app_running(configured.as_deref())?;
-    let catalog_warning = match active_kind {
-        ActiveKind::None => {
-            Some("尚未启用任何 API 服务，请先在“账号与服务”添加并启用一个服务。".into())
-        }
-        ActiveKind::Official => {
-            Some("当前使用 OpenAI 官方账号，模型选择器由订阅等级控制，无需解锁。".into())
-        }
-        ActiveKind::Provider if models.is_empty() => {
-            Some("当前服务商没有可用模型，请编辑服务并保存（保存时自动获取服务端模型）。".into())
-        }
-        ActiveKind::Provider => None,
-    };
+    let catalog_warning = (!matches!(active_kind, ActiveKind::Provider) || models.is_empty())
+        .then(|| empty_catalog_message(active_kind, app_running).to_owned());
     let warning = if !app_found {
-        Some("未找到 Codex 桌面应用，请在下方“Codex 应用”中手动选择，或安装 Codex 桌面版。".into())
+        Some("未找到 Codex。请在“设置”中的“启动程序”选择应用，或先安装 Codex。".into())
+    } else if matches!(active_kind, ActiveKind::Official) {
+        None
     } else if catalog_warning.is_some() {
         catalog_warning
     } else if app_running && debug_port.is_none() {
         Some(
-            "Codex 正在运行，但没有开启调试端口。为避免影响现有会话，请手动退出 Codex 后，再从概览页点击“打开 Codex（自动解锁）”。"
-                .into(),
+            "Codex 未开启调试端口。请先保存工作并完全退出 Codex，再点击顶部的“启动 Codex”。".into(),
         )
     } else if debug_port.is_none() {
-        Some("Codex 未运行。从概览页点击“打开 Codex（自动解锁）”即可启动并解锁模型列表。".into())
+        Some("Codex 未运行，请点击顶部的“启动 Codex”。".into())
     } else if injected {
         let state = diagnostics["state"].as_str();
         if state == Some("active") && diagnostics["models"] != json!(models) {
@@ -340,6 +364,13 @@ pub(crate) async fn status(store: &Store) -> Result<ModelUnlockStatus, AppError>
         None
     };
     Ok(ModelUnlockStatus {
+        state: model_state(
+            active_kind,
+            models.is_empty(),
+            injected,
+            diagnostics["state"].as_str(),
+            diagnostics["models"] == json!(models),
+        ),
         app_found,
         app_running,
         debug_port,
@@ -365,26 +396,18 @@ async fn unlock_on(
 ) -> Result<ModelUnlockResult, AppError> {
     let context = model_catalog_write_context(store, activation).await?;
     let (port, ws_url) = find_codex_debug_page_on(ports).await.ok_or_else(|| {
-        AppError::InvalidConfig(
-            "未找到带调试端口的 Codex 实例，请先用“以调试模式启动 Codex 并解锁”打开。".into(),
-        )
+        AppError::InvalidConfig("未找到带调试端口的 Codex 实例，请点击“启动调试实例”。".into())
     })?;
     let active_kind = context.active_kind;
     let catalog = context.catalog;
     if catalog.is_empty() {
         return Ok(ModelUnlockResult {
+            launch: "manual",
+            state: model_state(active_kind, true, false, None, false),
             port,
             injected: false,
             model_count: 0,
-            message: match active_kind {
-                ActiveKind::Official => {
-                    "当前使用 OpenAI 官方账号，模型选择器由订阅等级控制，无需解锁。".into()
-                }
-                ActiveKind::None => "尚未启用任何 API 服务，添加并启用服务后再解锁。".into(),
-                ActiveKind::Provider => {
-                    "当前服务商没有可用模型，请编辑服务并保存（保存时自动获取服务端模型）。".into()
-                }
-            },
+            message: empty_catalog_message(active_kind, true).into(),
         });
     }
     // 刷新 model_catalog_json 指向的目录文件，保证已运行实例也能读到自定义模型。
@@ -414,36 +437,27 @@ pub(crate) async fn launch_with_debug(
     ensure_active_official_account_usable(store, active_kind)?;
     let catalog = context.catalog;
     let configured = store.codex_app_setting()?;
-    let empty_message = |active_kind| match active_kind {
-        ActiveKind::Official => {
-            "Codex 已启动。官方账号的模型选择器由订阅等级控制，无需解锁。".to_string()
-        }
-        ActiveKind::None => {
-            "Codex 已启动。尚未启用任何 API 服务，添加并启用服务后再解锁。".to_string()
-        }
-        ActiveKind::Provider => {
-            "Codex 已启动。当前服务商没有可用模型，请编辑服务并保存后重试。".to_string()
-        }
-    };
     // 已有调试端口的运行实例：直接重新注入，不触碰运行中的进程。
     if let Some((port, ws_url)) = find_codex_debug_page_on(&debug_probe_ports(store)).await {
         let home = crate::codex::home(&store.codex_home_setting()?);
         write_model_catalog(&home, &catalog)?;
         if catalog.is_empty() {
             return Ok(ModelUnlockResult {
+                launch: "reused",
+                state: model_state(active_kind, true, false, None, false),
                 port,
                 injected: false,
                 model_count: 0,
-                message: empty_message(active_kind),
+                message: empty_catalog_message(active_kind, true).into(),
             });
         }
-        return inject(port, &ws_url, &catalog).await;
+        return launch_injection(port, &ws_url, &catalog, "reused").await;
     }
     // 单实例桌面应用通常会忽略第二次启动传入的调试参数；不关闭或重启
     // 用户现有的实例，直接要求用户手动退出后再启动。
     if platform::codex_app_running(configured.as_deref())? {
         return Err(AppError::InvalidConfig(
-            "Codex 已在运行但没有开启调试端口。请先完全退出 Codex（任务管理器中结束进程），再从概览页点击「打开 Codex（自动解锁）」。".into(),
+            "Codex 未开启调试端口。请先保存工作并完全退出 Codex，再点击顶部的“启动 Codex”。".into(),
         ));
     }
     let home = crate::codex::home(&store.codex_home_setting()?);
@@ -460,26 +474,52 @@ pub(crate) async fn launch_with_debug(
             break page;
         }
         if Instant::now() >= deadline {
-            let hint = if platform::codex_app_running(configured.as_deref())? {
-                "Codex 似乎已启动但未开启调试端口。请确认 Codex 是通过本工具启动的（而非手动双击），或手动退出后重试。"
-            } else {
-                "Codex 未能正常启动。请检查 Codex 路径是否正确（设置页 → Codex 应用），或手动启动 Codex 后再试。"
-            };
-            return Err(AppError::InvalidConfig(format!(
-                "等待 Codex 调试端口超时（30 秒）。{hint}"
-            )));
+            if platform::codex_app_running(configured.as_deref())? {
+                return Ok(ModelUnlockResult {
+                    launch: "launched",
+                    state: "debug_failed",
+                    port: debug_port,
+                    injected: false,
+                    model_count: catalog.len(),
+                    message: "请先保存工作并完全退出 Codex，再重新启动。".into(),
+                });
+            }
+            return Err(AppError::InvalidConfig(
+                "等待 Codex 调试端口超时（30 秒）。请核对启动程序路径。".into(),
+            ));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
     if catalog.is_empty() {
         return Ok(ModelUnlockResult {
+            launch: "launched",
+            state: model_state(active_kind, true, false, None, false),
             port,
             injected: false,
             model_count: 0,
-            message: empty_message(active_kind),
+            message: empty_catalog_message(active_kind, true).into(),
         });
     }
-    inject(port, &ws_url, &catalog).await
+    launch_injection(port, &ws_url, &catalog, "launched").await
+}
+async fn launch_injection(
+    port: u16,
+    ws_url: &str,
+    catalog: &[CodexModelInfo],
+    launch: &'static str,
+) -> Result<ModelUnlockResult, AppError> {
+    let result = match inject(port, ws_url, catalog).await {
+        Ok(result) => ModelUnlockResult { launch, ..result },
+        Err(error) => ModelUnlockResult {
+            launch,
+            state: "unlock_failed",
+            port,
+            injected: false,
+            model_count: catalog.len(),
+            message: error.to_string(),
+        },
+    };
+    Ok(result)
 }
 
 fn ensure_active_official_account_usable(
@@ -509,15 +549,11 @@ fn unlock_warning(state: Option<&str>) -> Option<&'static str> {
     match state {
         Some("active") => None,
         Some("restart_required") => {
-            Some("检测到旧版模型脚本。请完全退出 Codex，再从概览页重新启动。")
+            Some("检测到旧版模型脚本。请先保存工作并完全退出 Codex，再点击顶部的“启动 Codex”。")
         }
-        Some("no_models") => Some("没有可解锁的模型，请先添加 API 服务。"),
-        Some("waiting_for_client") => {
-            Some("Codex 加载完成后，如果模型仍未出现，请点击“解锁模型”重试。")
-        }
-        Some("waiting_for_selector") => {
-            Some("请打开 Codex 的模型选择器。若模型仍未出现，请点击“解锁模型”重试。")
-        }
+        Some("no_models") => Some(empty_catalog_message(ActiveKind::Provider, true)),
+        Some("waiting_for_client") => Some("请等待 Codex 加载完成。"),
+        Some("waiting_for_selector") => Some("请打开 Codex 的模型选择器。"),
         Some("waiting_for_result") => Some("模型列表尚未就绪，请稍后刷新状态。"),
         _ => Some("无法确认模型列表是否生效，请重新解锁。"),
     }
@@ -549,6 +585,14 @@ async fn inject(
         return Err(AppError::InvalidConfig(message));
     }
     Ok(ModelUnlockResult {
+        launch: "manual",
+        state: model_state(
+            ActiveKind::Provider,
+            catalog.is_empty(),
+            injected,
+            state,
+            result["status"] == "ok",
+        ),
         port,
         injected,
         model_count: catalog.len(),
@@ -1057,6 +1101,15 @@ mod fast_mode_cli_test;
 mod tests {
     use super::*;
     use crate::desktop_cdp::{PROBE_PORTS, probe_port};
+
+    #[test]
+    fn empty_catalog_guidance_respects_active_provider_sync_guard() {
+        let running = empty_catalog_message(ActiveKind::Provider, true);
+        assert!(running.contains("退出 Codex") && running.contains("同步模型"));
+        assert!(!empty_catalog_message(ActiveKind::Provider, false).contains("退出"));
+        assert!(!empty_catalog_message(ActiveKind::Official, true).contains("同步模型"));
+        assert!(empty_catalog_message(ActiveKind::None, false).contains("添加 API 服务"));
+    }
     use crate::models::{
         ActiveKind, ActiveState, CodexAuthCredential, CodexAuthTokens, OfficialAccountSource,
         ProviderAccountQuota, ProviderApiType, ProviderProfile, QuotaStatus, StoredOfficialAccount,
@@ -1847,14 +1900,43 @@ mod tests {
     }
 
     #[test]
+    fn model_state_never_claims_success_from_injection_alone() {
+        let provider = ActiveKind::Provider;
+        assert_eq!(
+            model_state(provider, false, true, Some("active"), false),
+            "unconfirmed"
+        );
+        assert_eq!(
+            model_state(provider, false, true, Some("waiting_for_selector"), true),
+            "waiting"
+        );
+        assert_eq!(
+            model_state(provider, false, false, Some("active"), true),
+            "idle"
+        );
+        assert_eq!(
+            model_state(provider, false, true, Some("active"), true),
+            "active"
+        );
+        assert_eq!(model_state(provider, true, false, None, false), "empty");
+        assert_eq!(
+            model_state(ActiveKind::Official, true, false, None, false),
+            "official"
+        );
+    }
+    #[test]
     fn pending_unlock_points_to_an_action_that_can_resolve_each_state() {
         let client = unlock_warning(Some("waiting_for_client")).unwrap();
-        assert!(client.contains("解锁模型") && !client.contains("刷新状态"));
-        let selector = unlock_warning(Some("waiting_for_selector")).unwrap();
-        assert!(selector.contains("模型选择器") && selector.contains("解锁模型"));
-        assert!(!selector.contains("刷新状态"));
-        let result = unlock_warning(Some("waiting_for_result")).unwrap();
-        assert!(result.contains("刷新状态") && !result.contains("模型选择器"));
+        assert_eq!(client, "请等待 Codex 加载完成。");
+        assert_eq!(
+            unlock_warning(Some("waiting_for_selector")),
+            Some("请打开 Codex 的模型选择器。")
+        );
+        assert!(
+            unlock_warning(Some("waiting_for_result"))
+                .unwrap()
+                .contains("刷新状态")
+        );
         assert!(unlock_warning(Some("active")).is_none());
     }
 
@@ -1893,6 +1975,6 @@ mod tests {
 
         assert!(result.is_err());
         let message = result.unwrap_err().to_string();
-        assert!(message.contains("调试端口"));
+        assert!(message.contains("调试端口") && message.contains("启动调试实例"));
     }
 }

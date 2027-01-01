@@ -3,10 +3,17 @@ import { useCallback, useRef, useState } from "react"
 import { errorMessage } from "@/lib/format"
 import { toast } from "@/components/ui/toast"
 
+export type ActionFeedback = {
+  title: string
+  description?: string
+  type: "error" | "warning" | "info" | "success"
+}
+
 type RunOptions<T> = {
-  success?: string
-  successDescription?: (result: T) => string | undefined
+  failure: string
+  feedback?: string | ((result: T) => ActionFeedback)
   onSuccess?: () => void
+  onSettled?: () => void
 }
 
 export function useAsyncAction<TKey = string>() {
@@ -30,29 +37,31 @@ export function useAsyncAction<TKey = string>() {
     async <T>(
       key: TKey,
       action: () => Promise<T>,
-      options?: RunOptions<T>
+      options: RunOptions<T>
     ): Promise<boolean> => {
       if (!begin(key)) return false
       try {
         const result = await action()
-        if (options?.success) {
-          toast.add({
-            title: options.success,
-            description: options.successDescription?.(result),
-            type: "success",
-          })
-        }
-        options?.onSuccess?.()
+        const notice =
+          typeof options.feedback === "function"
+            ? options.feedback(result)
+            : options.feedback
+              ? { title: options.feedback, type: "success" as const }
+              : undefined
+        if (notice) toast.add(notice)
+        if (notice?.type === "error") return false
+        options.onSuccess?.()
         return true
       } catch (reason) {
         toast.add({
-          title: "操作失败",
+          title: options.failure,
           description: errorMessage(reason),
           type: "error",
         })
         return false
       } finally {
         end(key)
+        options.onSettled?.()
       }
     },
     [begin, end]

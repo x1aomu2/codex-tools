@@ -8,6 +8,7 @@ use crate::{
     provider_sync,
     session_bridge::SessionBridge,
     session_index::{self, SessionIndex},
+    state::ActivationLock,
     storage::Store,
 };
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ fn may_write_now(
     if running()? {
         return Ok(false);
     }
-    Ok(provider_sync::configured_provider(home) == expected)
+    Ok(provider_sync::checked_provider(home)? == expected)
 }
 
 pub(crate) async fn scan_home(home: PathBuf) -> Result<RepairScan, AppError> {
@@ -38,17 +39,18 @@ pub(crate) async fn repair_home_with_paths(
     store: &Store,
     home: PathBuf,
     target_provider: String,
+    scope_key: String,
 ) -> Result<(RepairResult, Vec<PathBuf>), AppError> {
     let configured_app = store.codex_app_setting()?;
     let running = codex_running_check(configured_app.as_deref());
     ensure_codex_stopped_if(running()?)?;
-    let expected_configured_provider = provider_sync::configured_provider(&home);
     tokio::task::spawn_blocking(move || {
-        provider_sync::repair_with_guard_with_paths_for_app(
+        provider_sync::repair_confirmed(
             &home,
             &target_provider,
+            &scope_key,
             configured_app.as_deref(),
-            || may_write_now(&running, &home, &expected_configured_provider),
+            || running().map(|running| !running),
         )
     })
     .await
@@ -140,16 +142,7 @@ pub(crate) async fn repair_home_after_activation_with_commit(
 pub(crate) async fn sessions_scan(store: State<'_, Store>) -> Result<RepairScan, AppError> {
     let home = codex::home(&store.codex_home_setting()?);
     let result = scan_home(home.clone()).await.map(|mut scan| {
-        if let Some(notice) = store.repair_notice(&home) {
-            // The sessions page displays only the first warning. Preserve
-            // any current scan error alongside the previous repair notice.
-            if let Some(first) = scan.warnings.first_mut() {
-                first.push('；');
-                first.push_str(&notice);
-            } else {
-                scan.warnings.push(notice);
-            }
-        }
+        scan.previous_repair_notice = store.repair_notice(&home);
         scan
     });
     match &result {
@@ -165,15 +158,31 @@ pub(crate) async fn sessions_scan(store: State<'_, Store>) -> Result<RepairScan,
 }
 
 #[tauri::command]
+pub(crate) async fn sessions_prepare_repair(
+    store: State<'_, Store>,
+    target_provider: String,
+) -> Result<crate::models::SessionRepairPreview, AppError> {
+    let home = codex::home(&store.codex_home_setting()?);
+    tokio::task::spawn_blocking(move || {
+        provider_sync::prepare_manual_repair(&home, &target_provider)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
 #[tracing::instrument(name = "sessions_repair", skip_all)]
 pub(crate) async fn sessions_repair(
     store: State<'_, Store>,
     index: State<'_, SessionIndex>,
+    activation: State<'_, ActivationLock>,
     target_provider: String,
+    scope_key: String,
 ) -> Result<RepairResult, AppError> {
+    let _guard = activation.0.lock().await;
     let home = codex::home(&store.codex_home_setting()?);
     let index = index.inner().clone();
-    let result = repair_home_with_paths(&store, home.clone(), target_provider).await;
+    let result = repair_home_with_paths(&store, home.clone(), target_provider, scope_key).await;
     match result {
         Ok((repair, affected_paths)) => {
             store.record_repair_notice(home.clone(), &repair);
@@ -258,24 +267,46 @@ pub(crate) async fn sessions_sync_status(
         ));
     }
     let home = codex::home(&store.codex_home_setting()?);
-    let uncertain = bridge.uncertain.lock().await.clone();
     let mut unresolved = std::collections::HashSet::new();
-    for id in &thread_ids {
-        if let Some((action, affected)) = uncertain.get(id) {
-            if bridge
-                .confirm_applied(action, id, affected, &home)
-                .await
-                .unwrap_or(false)
+    let mut blocked = std::collections::HashSet::new();
+    {
+        // A status read must never remove a newer write's duplicate-submission guard.
+        let operation = bridge.operation.try_lock().ok();
+        let uncertain = bridge.uncertain.lock().await.clone();
+        for (id, (action, affected)) in &uncertain {
+            // Keep a recovery entry even when the original row has moved off this page.
+            // Probe only requested roots, never replay the mutation from a status read.
+            if operation.is_some()
+                && thread_ids.contains(id)
+                && bridge
+                    .confirm_applied(action, id, affected, &home)
+                    .await
+                    .unwrap_or(false)
             {
                 bridge.uncertain.lock().await.remove(id);
             } else {
                 unresolved.insert(id.clone());
+                blocked.extend(affected.iter().cloned());
             }
         }
     }
     let mut status = bridge.status(&thread_ids, &home);
+    if !status.connected {
+        let configured = store.codex_app_setting()?;
+        status.message =
+            match tokio::task::spawn_blocking(move || codex_running_check(configured.as_deref())())
+                .await
+            {
+                Ok(Ok(false)) => "会话同步未连接，请启动 Codex。".into(),
+                Ok(Ok(true)) => {
+                    "会话同步未连接。请先保存工作并完全退出 Codex，再点击“启动 Codex”。".into()
+                }
+                _ => status.message,
+            };
+    }
+    status.pending_thread_ids = unresolved.iter().cloned().collect();
     for thread in &mut status.threads {
-        if unresolved.contains(&thread.thread_id) {
+        if unresolved.contains(&thread.thread_id) || blocked.contains(&thread.thread_id) {
             thread.state = "unknown".into();
             thread.blocked_reason = Some("上次操作结果尚未确认，为避免重复提交暂不能操作。".into());
         }
@@ -317,6 +348,51 @@ pub(crate) async fn sessions_prepare_delete(
     })
 }
 
+fn verify_delete_scope(
+    confirmed_thread_ids: Option<Vec<String>>,
+    ids: &[String],
+) -> Result<(), AppError> {
+    let mut confirmed = confirmed_thread_ids
+        .ok_or_else(|| AppError::InvalidConfig("永久删除必须先确认受影响的会话。".into()))?;
+    let mut current = ids.to_vec();
+    confirmed.sort();
+    confirmed.dedup();
+    current.sort();
+    current.dedup();
+    if confirmed != current {
+        return Err(AppError::InvalidConfig(
+            "派生会话范围已变化，请重新核对删除范围。".into(),
+        ));
+    }
+    Ok(())
+}
+impl SessionMutationResult {
+    fn pending(message: impl Into<String>) -> Self {
+        Self {
+            pending: true,
+            message: message.into(),
+        }
+    }
+    fn confirmed(message: &str) -> Self {
+        Self {
+            pending: false,
+            message: message.to_owned(),
+        }
+    }
+}
+fn overlaps_pending(
+    ids: &[String],
+    pending: &std::collections::HashMap<String, (String, Vec<String>)>,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let targets: std::collections::HashSet<_> = ids.iter().collect();
+    pending.iter().any(|(root, (_, children))| {
+        targets.contains(root) || children.iter().any(|id| targets.contains(id))
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn sessions_mutate(
     app: tauri::AppHandle,
@@ -342,22 +418,20 @@ pub(crate) async fn sessions_mutate(
     let short_action = method.strip_prefix("thread/").unwrap_or_default();
     let pending = bridge.uncertain.lock().await.get(&thread_id).cloned();
     if let Some((previous, ids)) = pending {
-        bridge.refresh_catalog(&app).await?;
-        if bridge
-            .confirm_applied(&previous, &thread_id, &ids, &home)
-            .await?
+        if bridge.refresh_catalog(&app).await.is_ok()
+            && bridge
+                .confirm_applied(&previous, &thread_id, &ids, &home)
+                .await
+                .unwrap_or(false)
         {
             bridge.uncertain.lock().await.remove(&thread_id);
             // Reconcile the previously submitted write; never submit it a second time.
             if previous == short_action {
-                return Ok(SessionMutationResult {
-                    message: label.into(),
-                });
+                return Ok(SessionMutationResult::confirmed(label));
             }
         } else {
-            return Err(AppError::InvalidConfig(
-                "上次操作结果尚未确认，为避免重复提交暂不能再次操作。请核对 Codex 中的会话状态。"
-                    .into(),
+            return Ok(SessionMutationResult::pending(
+                "上次操作结果待确认，未重复提交。",
             ));
         }
     }
@@ -366,9 +440,7 @@ pub(crate) async fn sessions_mutate(
     if action == SessionAction::Archive && root.archived
         || action == SessionAction::Unarchive && !root.archived
     {
-        return Ok(SessionMutationResult {
-            message: label.into(),
-        });
+        return Ok(SessionMutationResult::confirmed(label));
     }
     let affected = if action == SessionAction::Unarchive {
         vec![crate::models::SessionAffectedThread {
@@ -384,18 +456,12 @@ pub(crate) async fn sessions_mutate(
     };
     let ids: Vec<_> = affected.iter().map(|t| t.id.clone()).collect();
     if action == SessionAction::Delete {
-        let mut confirmed = confirmed_thread_ids
-            .ok_or_else(|| AppError::InvalidConfig("永久删除必须先确认受影响的会话。".into()))?;
-        let mut current = ids.clone();
-        confirmed.sort();
-        confirmed.dedup();
-        current.sort();
-        current.dedup();
-        if confirmed != current {
-            return Err(AppError::InvalidConfig(
-                "派生会话范围已变化，请关闭弹窗并重新确认删除范围。".into(),
-            ));
-        }
+        verify_delete_scope(confirmed_thread_ids, &ids)?;
+    }
+    if overlaps_pending(&ids, &*bridge.uncertain.lock().await) {
+        return Err(AppError::InvalidConfig(
+            "关联会话仍有待确认的操作，请先重新核对。".into(),
+        ));
     }
     let attempt = match bridge.mutate(method, &thread_id, &ids).await {
         Ok(outcome)
@@ -444,8 +510,8 @@ pub(crate) async fn sessions_mutate(
                     .lock()
                     .await
                     .insert(thread_id.clone(), (short_action.into(), ids));
-                return Err(AppError::Internal(format!(
-                    "Codex 已处理操作，但同步核对失败：{error}"
+                return Ok(SessionMutationResult::pending(format!(
+                    "已提交，暂时无法核对。{error}"
                 )));
             }
             if !native_confirmed
@@ -459,13 +525,11 @@ pub(crate) async fn sessions_mutate(
                     .lock()
                     .await
                     .insert(thread_id, (short_action.into(), ids));
-                return Err(AppError::Internal(
-                    "Codex 返回成功，但会话状态尚未确认，请核对后再操作。".into(),
+                return Ok(SessionMutationResult::pending(
+                    "Codex 已接收操作，正在等待会话状态更新。",
                 ));
             }
-            Ok(SessionMutationResult {
-                message: label.into(),
-            })
+            Ok(SessionMutationResult::confirmed(label))
         }
         Err(error) => {
             {
@@ -487,12 +551,10 @@ pub(crate) async fn sessions_mutate(
                         .unwrap_or(false)
                 {
                     bridge.uncertain.lock().await.remove(&thread_id);
-                    return Ok(SessionMutationResult {
-                        message: label.into(),
-                    });
+                    return Ok(SessionMutationResult::confirmed(label));
                 }
             }
-            Err(error)
+            Ok(SessionMutationResult::pending(error.to_string()))
         }
     }
 }
@@ -502,6 +564,54 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::fs;
+
+    #[test]
+    fn ipc_delete_pending_blocks_only_overlapping_subtrees() {
+        let pending = std::collections::HashMap::from([(
+            "root".into(),
+            ("delete".into(), vec!["child".into()]),
+        )]);
+        assert!(overlaps_pending(&["root".into()], &pending));
+        assert!(overlaps_pending(
+            &["other".into(), "child".into()],
+            &pending
+        ));
+        assert!(!overlaps_pending(&["unrelated".into()], &pending));
+    }
+    #[test]
+    fn ipc_delete_unverified_response_is_not_a_confirmed_result() {
+        let pending = serde_json::to_value(SessionMutationResult::pending("同步中断")).unwrap();
+        assert_eq!(pending["pending"], true);
+        assert_eq!(pending["message"], "同步中断");
+        assert!(!SessionMutationResult::confirmed("已永久删除").pending);
+    }
+    #[test]
+    fn ipc_delete_requires_the_exact_confirmed_set() {
+        for case in crate::ipc_fixture::cases()["deleteCases"]
+            .as_array()
+            .unwrap()
+        {
+            let confirmed = serde_json::from_value(case["ids"].clone()).unwrap();
+            assert_eq!(
+                case["valid"],
+                verify_delete_scope(confirmed, &["session-0".into()]).is_ok()
+            );
+        }
+        assert!(
+            verify_delete_scope(
+                Some(vec!["child".into(), "root".into()]),
+                &["root".into(), "child".into()]
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_delete_scope(
+                Some(vec!["root".into(), "old".into()]),
+                &["root".into(), "new".into()]
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn successful_background_repair_notices_follow_only_the_matching_home() {
@@ -540,6 +650,8 @@ mod tests {
         running.set(false);
         fs::write(temp.path().join("config.toml"), "model_provider='custom'").unwrap();
         assert!(!may_write_now(&check, temp.path(), "openai").unwrap());
+        fs::write(temp.path().join("config.toml"), "model_provider=[").unwrap();
+        assert!(may_write_now(&check, temp.path(), "openai").is_err());
     }
 
     #[tokio::test]

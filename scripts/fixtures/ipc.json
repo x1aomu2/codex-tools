@@ -1,0 +1,209 @@
+{
+  "imports": [
+    {
+      "id": "same-local-identity",
+      "input": {
+        "name": "Local",
+        "content": "[{\"access_token\":\"at-fixture-repeat\"},{\"access_token\":\"at-fixture-repeat\"}]"
+      },
+      "names": ["Local #2", "Local #2"],
+      "ids": [
+        "proxy-192dee013374a577049cfa7d",
+        "proxy-192dee013374a577049cfa7d"
+      ],
+      "formats": ["通用登录凭据 JSON"],
+      "storedCount": 1
+    },
+    {
+      "id": "organization",
+      "input": {
+        "name": "Org",
+        "content": "fixture.eyJvcmdhbml6YXRpb25zIjpbeyJpZCI6InRlYW0tb3JnIn1dfQ.demo"
+      },
+      "names": ["Org"],
+      "ids": ["team-org"],
+      "formats": ["Access Token"]
+    },
+    {
+      "id": "reimport",
+      "input": {
+        "name": "Group",
+        "content": "[{\"account_id\":\"shared\",\"access_token\":\"at-fixture-0\"},{\"account_id\":\"shared\",\"access_token\":\"at-fixture-1\"}]"
+      },
+      "names": ["Group #2", "Group #2"],
+      "ids": ["shared", "shared"],
+      "formats": ["通用登录凭据 JSON"],
+      "storedCount": 1
+    },
+    {
+      "id": "shared-email",
+      "input": {
+        "name": "Group",
+        "content": "[{\"account_id\":\"shared\",\"access_token\":\"at-fixture-0\",\"email\":\"person-0@example.test\"},{\"account_id\":\"shared\",\"access_token\":\"at-fixture-1\",\"email\":\"person-1@example.test\"}]"
+      },
+      "names": ["Group #1", "Group #2"],
+      "ids": ["shared", "shared"],
+      "formats": ["通用登录凭据 JSON"],
+      "storedCount": 2
+    },
+    {
+      "id": "shared-subject",
+      "input": {
+        "name": "Group",
+        "content": "[{\"account_id\":\"shared\",\"access_token\":\"at-fixture-0\",\"id_token\":\"fixture.eyJzdWIiOiJhIn0.demo\"},{\"account_id\":\"shared\",\"access_token\":\"at-fixture-1\",\"id_token\":\"fixture.eyJzdWIiOiJiIn0.demo\"}]"
+      },
+      "names": ["Group #1", "Group #2"],
+      "ids": ["shared", "shared"],
+      "formats": ["通用登录凭据 JSON"],
+      "storedCount": 2
+    },
+    {
+      "id": "email",
+      "input": {
+        "content": "{\"access_token\":\"at-fixture-mail\",\"account_id\":\"demo-mail\",\"email\":\"demo@example.test\"}"
+      },
+      "names": ["demo@example.test"],
+      "ids": ["demo-mail"],
+      "formats": ["通用登录凭据 JSON"]
+    },
+    {
+      "id": "numberedLimit",
+      "input": {
+        "content": "at-fixture-limit",
+        "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "nameOffset": 1
+      },
+      "error": true
+    },
+    {
+      "id": "duplicateRefresh",
+      "input": {
+        "content": "[{\"refresh_token\":\"rt-fixture-same\"},{\"refresh_token\":\"rt-fixture-same\"}]"
+      },
+      "error": true,
+      "noExchange": true
+    },
+    {
+      "id": "single",
+      "input": {
+        "content": "at-fixture-one",
+        "name": "One",
+        "accountId": " demo-one "
+      },
+      "names": ["One"],
+      "ids": ["demo-one"],
+      "formats": ["Access Token"]
+    },
+    {
+      "id": "batch",
+      "input": {
+        "content": "[{\"account_id\":\"demo-a\",\"access_token\":\"at-fixture-a\"},{\"accountId\":\"demo-b\",\"accessToken\":\"at-fixture-b\"}]",
+        "name": "Team"
+      },
+      "names": ["Team #1", "Team #2"],
+      "ids": ["demo-a", "demo-b"],
+      "formats": ["通用登录凭据 JSON"]
+    },
+    {
+      "id": "retry",
+      "input": {
+        "content": "{\"accounts\":[{\"credentials\":{\"account_id\":\"demo-a\",\"access_token\":\"at-fixture-a\"}}]}",
+        "name": "One",
+        "nameOffset": 1
+      },
+      "names": ["One #2"],
+      "ids": ["demo-a"],
+      "formats": ["Sub2API"]
+    },
+    {
+      "id": "ordered",
+      "input": {
+        "content": "[{\"type\":\"codex\",\"chatgpt_account_id\":\"demo-c\",\"account_id\":\"demo-a\",\"access_token\":\"at-fixture-a\"},{\"provider\":\"codex\",\"accountId\":\"demo-b\",\"accessToken\":\"at-fixture-b\"}]",
+        "name": "Batch",
+        "nameOffset": 2
+      },
+      "names": ["Batch #3", "Batch #4"],
+      "ids": ["demo-c", "demo-b"],
+      "formats": ["CPA", "9router"]
+    },
+    {
+      "id": "empty",
+      "input": {
+        "content": "  ",
+        "name": "Bad"
+      },
+      "error": true
+    },
+    {
+      "id": "invalidJson",
+      "input": {
+        "content": "[",
+        "name": "Bad"
+      },
+      "error": true
+    },
+    {
+      "id": "noRows",
+      "input": {
+        "content": "[]",
+        "name": "Bad"
+      },
+      "error": true
+    },
+    {
+      "id": "missingToken",
+      "input": {
+        "content": "[{\"account_id\":\"demo-a\",\"access_token\":\"at-fixture-a\"},{}]",
+        "name": "Bad"
+      },
+      "error": true
+    },
+    {
+      "id": "wrongType",
+      "input": {
+        "content": "[null]",
+        "name": "Bad"
+      },
+      "error": true
+    },
+    {
+      "id": "unified",
+      "input": {
+        "content": "[{\"account_id\":\"demo-a\",\"access_token\":\"at-fixture-a\"},{\"accountId\":\"demo-b\",\"accessToken\":\"at-fixture-b\"}]",
+        "name": "Bad",
+        "accountId": "unified"
+      },
+      "error": true
+    }
+  ],
+  "settingKeys": ["configured", "configuredValid", "detected"],
+  "importKeys": ["accounts", "detectedFormats", "partial", "savedCount"],
+  "partialKeys": ["message", "retryFrom"],
+  "previewKeys": ["count", "modelResetCount", "scopeKey", "targetProvider"],
+  "deleteCases": [
+    {
+      "ids": null,
+      "valid": false
+    },
+    {
+      "ids": [],
+      "valid": false
+    },
+    {
+      "ids": ["other"],
+      "valid": false
+    },
+    {
+      "ids": ["session-0", "other"],
+      "valid": false
+    },
+    {
+      "ids": ["session-0", "session-0"],
+      "valid": true
+    },
+    {
+      "ids": ["session-0"],
+      "valid": true
+    }
+  ]
+}

@@ -19,7 +19,6 @@ import {
   Dialog,
   DialogBody,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -44,31 +43,53 @@ import type {
 } from "@/types"
 
 import { resetCreditFailure } from "./reset-credits"
+import { accountLabel, accountTitle } from "@/lib/connection-identity"
 
 type CachedDetails = { revision: number | null; details: ResetCreditDetails }
 const detailCache = new Map<string, CachedDetails>()
-const detailInflight = new Map<string, Promise<ResetCreditDetails>>()
+const detailInflight = new Map<
+  string,
+  { revision: number | null; request: Promise<ResetCreditDetails> }
+>()
 const operationKeys = new Map<string, string>()
 const unknownOperations = new Set<string>()
+const redeemedOperations = new Set<string>()
 const operationId = (accountId: string, creditId: string) =>
-  `${accountId}:${creditId}`
+  JSON.stringify([accountId, creditId])
 
 function loadDetails(accountId: string, revision: number | null) {
   const cached = detailCache.get(accountId)
   if (cached?.revision === revision) return Promise.resolve(cached.details)
   const pending = detailInflight.get(accountId)
-  if (pending) return pending
-  const request = call("connections_get_reset_credits", { accountId }).then(
-    (details) => {
-      detailCache.set(accountId, { revision, details })
+  if (pending?.revision === revision) return pending.request
+  const request = call("connections_get_reset_credits", { accountId })
+    .then((details) => {
+      if (details.accountId !== accountId)
+        throw new Error("重置卡所属账号已变化。")
+      if (detailInflight.get(accountId)?.request === request) {
+        for (const credit of details.credits) {
+          if (credit.status === "redeemed")
+            unknownOperations.delete(operationId(accountId, credit.id))
+        }
+        detailCache.set(accountId, { revision, details })
+      }
       return details
-    }
-  )
-  detailInflight.set(accountId, request)
-  return request.finally(() => detailInflight.delete(accountId))
+    })
+    .finally(() => {
+      if (detailInflight.get(accountId)?.request === request)
+        detailInflight.delete(accountId)
+    })
+  detailInflight.set(accountId, { revision, request })
+  return request
 }
-const creditTitle = (credit: ResetCredit) =>
-  credit.title?.trim() || credit.resetType?.trim() || "重置卡"
+function creditTitle(credit: ResetCredit) {
+  const kind = credit.resetType?.trim()
+  return (
+    credit.title?.trim() ||
+    (kind === "rate_limit" ? "额度重置卡" : kind) ||
+    "重置卡"
+  )
+}
 const creditIsUsable = (credit: ResetCredit) =>
   credit.status === "available" &&
   (credit.expiresAt == null || credit.expiresAt * 1000 > Date.now())
@@ -88,13 +109,30 @@ function statusText(credit: ResetCredit) {
 }
 function outcomeText(outcome: ResetCreditConsumeOutcome) {
   return {
-    reset: "重置已提交并由服务端确认。",
-    already_redeemed: "该卡此前已使用；已刷新服务端状态。",
-    nothing_to_reset: "服务端没有可重置的额度。",
+    reset: "额度已重置。",
+    already_redeemed: "该卡已使用。",
+    nothing_to_reset: "当前没有可重置的额度。",
     no_credit: "服务端未接受这张重置卡。",
     failed: "服务端未完成重置。",
-    unknown: "服务端返回了未知结果；未自动重试。",
+    unknown: "使用结果待确认，请勿重复提交。",
   }[outcome]
+}
+function expiry(credit: ResetCredit) {
+  return credit.expiresAt == null
+    ? "到期时间未知"
+    : "到期：" + formatDate(credit.expiresAt, true)
+}
+function distinctDescription(credit: ResetCredit) {
+  const description = credit.description?.trim()
+  const normalize = (s: string) => s.replace(/[。.!！\s]/g, "")
+  if (
+    !description ||
+    [creditTitle(credit), statusText(credit), expiry(credit)].some(
+      (s) => normalize(s) === normalize(description)
+    )
+  )
+    return
+  return description
 }
 export function ResetCreditsDialog({
   account,
@@ -109,9 +147,19 @@ export function ResetCreditsDialog({
 }) {
   const [details, setDetails] = useState<ResetCreditDetails>()
   const [loading, setLoading] = useState(false)
+  const [retry, reload] = useState(0)
   const [loadError, setLoadError] = useState<string>()
   const [resultMessage, setResultMessage] = useState<string>()
-  const [confirming, setConfirming] = useState<ResetCredit>()
+  const [confirmation, setConfirmation] = useState<{
+    credit: ResetCredit
+    accountId: string
+    revision: number | null
+  }>()
+  const confirming =
+    confirmation?.accountId === account?.id &&
+    confirmation?.revision === (account?.quota.fetchedAt ?? null)
+      ? confirmation?.credit
+      : undefined
   const [using, setUsing] = useState(false)
   const usingRef = useRef(false)
   const useButton = useRef<HTMLButtonElement | null>(null)
@@ -127,7 +175,8 @@ export function ResetCreditsDialog({
     const cached = detailCache.get(accountId)
     void Promise.resolve().then(() => {
       if (cancelled) return
-      setDetails(cached?.revision === revision ? cached.details : undefined)
+      setDetails(cached?.details)
+      setConfirmation(undefined)
       setLoadError(undefined)
       setLoading(cached?.revision !== revision)
     })
@@ -144,19 +193,33 @@ export function ResetCreditsDialog({
     return () => {
       cancelled = true
     }
-  }, [accountId, open, revision])
+  }, [accountId, open, revision, retry])
   const restoreFocus = () =>
     requestAnimationFrame(() => useButton.current?.focus())
   const closeConfirmation = () => {
     if (!usingRef.current) {
-      setConfirming(undefined)
+      setConfirmation(undefined)
       restoreFocus()
     }
   }
   const consume = async () => {
-    if (!account || !confirming || usingRef.current) return
+    if (
+      !account ||
+      !confirming ||
+      usingRef.current ||
+      loading ||
+      loadError ||
+      details?.accountId !== account.id ||
+      !details.credits.includes(confirming)
+    )
+      return
+    if (!creditIsUsable(confirming)) {
+      setResultMessage("重置卡已过期，未提交使用请求。")
+      closeConfirmation()
+      return
+    }
     const key = operationId(account.id, confirming.id)
-    if (unknownOperations.has(key)) return
+    if (unknownOperations.has(key) || redeemedOperations.has(key)) return
     const idempotencyKey = operationKeys.get(key) ?? crypto.randomUUID()
     operationKeys.set(key, idempotencyKey)
     usingRef.current = true
@@ -168,19 +231,48 @@ export function ResetCreditsDialog({
         creditId: confirming.id,
         idempotencyKey,
       })
-      detailCache.set(account.id, {
-        revision: result.quota?.fetchedAt ?? revision,
-        details: result.details,
-      })
-      setDetails(result.details)
-      setConfirming(undefined)
+      detailInflight.delete(account.id)
+      const wrongAccount = result.details.accountId !== account.id
+      const detailsFailed =
+        wrongAccount ||
+        (result.details.summary.detailsStatus === "unknown" &&
+          !!result.refreshError &&
+          !result.details.credits.length)
+      if (detailsFailed) {
+        detailCache.delete(account.id)
+        setLoadError(
+          wrongAccount ? "重置卡所属账号已变化。" : result.refreshError
+        )
+      } else {
+        detailCache.set(account.id, {
+          revision: result.quota?.fetchedAt ?? revision,
+          details: result.details,
+        })
+        setDetails(result.details)
+      }
+      const redeemed =
+        !wrongAccount &&
+        result.details.credits.some(
+          (item) => item.id === confirming.id && item.status === "redeemed"
+        )
+      if (
+        redeemed ||
+        result.outcome === "reset" ||
+        result.outcome === "already_redeemed"
+      ) {
+        redeemedOperations.add(key)
+      }
+      setConfirmation(undefined)
       if (result.outcome === "unknown") {
         unknownOperations.add(key)
       } else {
         operationKeys.delete(key)
       }
       setResultMessage(
-        [outcomeText(result.outcome), result.refreshError]
+        [
+          outcomeText(result.outcome),
+          detailsFailed ? undefined : result.refreshError,
+        ]
           .filter(Boolean)
           .join(" ")
       )
@@ -189,7 +281,11 @@ export function ResetCreditsDialog({
     } catch (reason) {
       const failure = resetCreditFailure(reason)
       if (failure.unknown) unknownOperations.add(key)
-      setConfirming(undefined)
+      else {
+        detailCache.delete(account.id)
+        reload((n) => n + 1)
+      }
+      setConfirmation(undefined)
       setResultMessage(failure.message)
       restoreFocus()
     } finally {
@@ -204,8 +300,7 @@ export function ResetCreditsDialog({
       (a.expiresAt ?? Number.MAX_SAFE_INTEGER) -
       (b.expiresAt ?? Number.MAX_SAFE_INTEGER)
   )
-  const title =
-    account?.remark.trim() || account?.name || account?.email || "OpenAI 账号"
+  const title = account ? accountTitle(account) : "OpenAI 账号"
   return (
     <>
       <Dialog
@@ -219,58 +314,70 @@ export function ResetCreditsDialog({
           showCloseButton={!confirming && !using}
         >
           <DialogHeader>
-            <DialogTitle>重置卡</DialogTitle>
-            <DialogDescription>所属账号：{title}</DialogDescription>
+            <DialogTitle className="[overflow-wrap:anywhere]">
+              {title} · 重置卡
+            </DialogTitle>
           </DialogHeader>
           <DialogBody>
             {loading ? (
               <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
                 <Spinner /> 正在读取重置卡…
               </div>
-            ) : loadError && !details ? (
-              <Alert variant="destructive">
-                <HugeiconsIcon icon={InformationCircleIcon} />
-                <AlertTitle>无法读取重置卡</AlertTitle>
-                <AlertDescription>{loadError}</AlertDescription>
-              </Alert>
             ) : (
               <div className="flex flex-col gap-3">
-                <p className="text-sm text-muted-foreground">
-                  {visibleDetails?.summary.availableCount == null
-                    ? "服务端未提供可用重置卡数量。"
-                    : `服务端可用数量：${visibleDetails.summary.availableCount} 张`}
-                </p>
-                {visibleDetails?.summary.detailsStatus === "partial" && (
-                  <Alert>
-                    <HugeiconsIcon icon={InformationCircleIcon} />
-                    <AlertDescription>
-                      服务端仅提供了部分卡片详情；数量以上方服务端摘要为准。
-                    </AlertDescription>
-                  </Alert>
-                )}
-                {resultMessage && (
+                {!loadError || visibleDetails ? (
                   <p className="text-sm text-muted-foreground">
+                    {visibleDetails?.summary.availableCount == null
+                      ? "可用数量未知"
+                      : `可用 ${visibleDetails.summary.availableCount} 张`}
+                    {visibleDetails?.summary.detailsStatus === "partial" &&
+                      " · 仅显示部分卡片"}
+                  </p>
+                ) : null}
+                {resultMessage && (
+                  <p role="status" className="text-sm">
                     {resultMessage}
                   </p>
                 )}
                 {loadError && (
                   <Alert variant="destructive">
                     <HugeiconsIcon icon={InformationCircleIcon} />
-                    <AlertTitle>部分重置卡读取失败</AlertTitle>
-                    <AlertDescription>{loadError}</AlertDescription>
+                    <AlertTitle>
+                      {visibleDetails
+                        ? "读取失败，显示上次结果"
+                        : "无法读取重置卡"}
+                    </AlertTitle>
+                    <AlertDescription>
+                      {loadError}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => reload((n) => n + 1)}
+                      >
+                        重试
+                      </Button>
+                    </AlertDescription>
                   </Alert>
                 )}
                 <div className="max-h-[min(50vh,26rem)] overflow-y-auto overscroll-contain pr-1">
-                  <ItemGroup>
+                  <ItemGroup className="gap-0! divide-y">
                     {credits.map((credit) => {
                       const key = account
                         ? operationId(account.id, credit.id)
                         : credit.id
+                      const state = redeemedOperations.has(key)
+                        ? "已使用"
+                        : unknownOperations.has(key)
+                          ? "待确认"
+                          : statusText(credit)
+                      const showState = ![state, state + "卡"].includes(
+                        creditTitle(credit)
+                      )
                       return (
                         <Item
                           key={credit.id}
                           size="xs"
-                          variant="outline"
+                          variant="row"
                           className="items-center"
                         >
                           <ItemContent className="min-w-0">
@@ -278,17 +385,12 @@ export function ResetCreditsDialog({
                               <span className="min-w-0 break-words">
                                 {creditTitle(credit)}
                               </span>
-                              <Badge variant="outline">
-                                {statusText(credit)}
-                              </Badge>
+                              {showState && (
+                                <Badge variant="outline">{state}</Badge>
+                              )}
                             </ItemTitle>
-                            <ItemDescription>
-                              到期：
-                              {credit.expiresAt == null
-                                ? "未提供到期时间"
-                                : formatDate(credit.expiresAt, true)}
-                            </ItemDescription>
-                            {credit.description && (
+                            <ItemDescription>{expiry(credit)}</ItemDescription>
+                            {distinctDescription(credit) && (
                               <ItemDescription>
                                 {credit.description}
                               </ItemDescription>
@@ -299,13 +401,20 @@ export function ResetCreditsDialog({
                               type="button"
                               size="sm"
                               disabled={
+                                Boolean(loadError) ||
                                 !creditIsUsable(credit) ||
                                 unknownOperations.has(key) ||
+                                redeemedOperations.has(key) ||
                                 using
                               }
                               onClick={(event) => {
                                 useButton.current = event.currentTarget
-                                setConfirming(credit)
+                                if (accountId)
+                                  setConfirmation({
+                                    accountId,
+                                    credit,
+                                    revision,
+                                  })
                               }}
                             >
                               使用
@@ -314,10 +423,10 @@ export function ResetCreditsDialog({
                         </Item>
                       )
                     })}
-                    {!credits.length && (
+                    {!credits.length && !loadError && (
                       <Empty>
                         <EmptyHeader>
-                          <EmptyTitle>暂无可展示的重置卡详情</EmptyTitle>
+                          <EmptyTitle>暂无重置卡详情</EmptyTitle>
                         </EmptyHeader>
                       </Empty>
                     )}
@@ -346,16 +455,13 @@ export function ResetCreditsDialog({
           <AlertDialogHeader>
             <AlertDialogTitle>确认使用重置卡？</AlertDialogTitle>
             <AlertDialogDescription>
-              <span className="block">账号：{title}</span>
+              <span className="block [overflow-wrap:anywhere]">
+                账号：{account ? accountLabel(account) : title}
+              </span>
               <span className="block">
                 卡片：{confirming ? creditTitle(confirming) : ""}
               </span>
-              <span className="block">
-                到期：
-                {confirming?.expiresAt == null
-                  ? "未提供到期时间"
-                  : formatDate(confirming.expiresAt, true)}
-              </span>
+              <span className="block">{confirming && expiry(confirming)}</span>
               <span className="mt-2 block">此操作不可撤销。</span>
             </AlertDialogDescription>
           </AlertDialogHeader>

@@ -19,8 +19,7 @@ function markupFor({
       kind="account"
       id="account-1"
       name={name}
-      description="账号说明"
-      details={<div data-testid="details">邮箱和 5H/7D 额度详情</div>}
+      description={<div data-testid="details">邮箱和 5H/7D 额度详情</div>}
       active={active}
       canView
       selected={selected}
@@ -40,12 +39,12 @@ describe("ConnectionItem 状态与详情布局", () => {
   it.each([
     { name: "无状态徽章", active: false, selected: false, badges: [] },
     { name: "当前", active: true, selected: false, badges: ["当前"] },
-    { name: "已选", active: false, selected: true, badges: ["已选"] },
+    { name: "正在查看", active: false, selected: true, badges: ["正在查看"] },
     {
       name: "当前和已选",
       active: true,
       selected: true,
-      badges: ["当前", "已选"],
+      badges: ["当前"],
     },
   ])(
     "$name 时标题和徽章在 header，详情保持独立全宽",
@@ -65,6 +64,7 @@ describe("ConnectionItem 状态与详情布局", () => {
       expect(markup).toMatch(
         /data-slot="item-header"[^>]*class="[^"]*\bmin-h-5\b/
       )
+      expect(markup.match(/邮箱和 5H\/7D 额度详情/g)).toHaveLength(1)
       expect(detailsStart).toBeGreaterThan(contentStart)
       expect(detailsStart).toBeLessThan(footerStart)
       expect(markup).toMatch(
@@ -74,6 +74,8 @@ describe("ConnectionItem 状态与详情布局", () => {
         expect(headerMarkup).toContain(badge)
       }
       expect(headerMarkup).not.toContain("凭据失效")
+      expect(headerMarkup.includes("正在查看")).toBe(selected && !active)
+      expect(markup.includes("设为当前")).toBe(!active)
     }
   )
 
@@ -89,7 +91,7 @@ describe("ConnectionItem 状态与详情布局", () => {
     const detailsStart = markup.indexOf('data-testid="details"')
 
     expect(markup.slice(0, contentStart)).toContain("当前")
-    expect(markup.slice(0, contentStart)).toContain("已选")
+    expect(markup.slice(0, contentStart)).not.toContain("正在查看")
     expect(markup.slice(0, contentStart)).toContain("凭据失效")
     expect(detailsStart).toBeGreaterThan(contentStart)
     expect(detailsStart).toBeLessThan(footerStart)

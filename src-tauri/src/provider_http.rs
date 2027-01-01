@@ -108,6 +108,9 @@ fn parse_model_details_payload(
         .get("data")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| AppError::InvalidConfig("模型列表响应缺少 data 数组。".into()))?;
+    if items.is_empty() {
+        return Err(AppError::EmptyModelList);
+    }
     if items.len() > MAX_FETCHED_MODELS {
         return Err(AppError::InvalidConfig(format!(
             "模型列表数量超过允许的 {MAX_FETCHED_MODELS} 个。"
@@ -774,7 +777,13 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let error = fetch_model_details(&client, &provider).await.unwrap_err();
-        assert!(error.to_string().contains("没有返回可用的模型列表"));
+        assert!(matches!(error, AppError::EmptyModelList));
+        for invalid in [json!({}), json!({"data":[{"id":"  "}]})] {
+            assert!(matches!(
+                parse_model_details_payload(&invalid),
+                Err(AppError::InvalidConfig(_))
+            ));
+        }
         server.join().unwrap();
     }
 

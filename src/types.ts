@@ -18,6 +18,8 @@ export type Provider = {
   contextWindowOverride?: number | null
   /** 服务 /models 接口返回的可用模型列表（保存服务时静默获取） */
   availableModels?: string[]
+  /** 仅本次保存操作返回，刷新列表后不推断历史状态。 */
+  modelSync?: "empty" | "failed" | "synced"
   /** 用户手动添加的自定义模型 id；与 availableModels 一起构成有效模型 */
   customModels?: string[]
   /** 写入 Codex 的模型列表；未设置时默认使用全部可用模型 */
@@ -397,6 +399,7 @@ export type Session = {
 export type SessionAction = "archive" | "unarchive" | "delete"
 
 export type SessionSyncStatus = {
+  pendingThreadIds?: string[]
   connected: boolean
   message: string
   threads: Array<{
@@ -412,7 +415,7 @@ export type SessionDeletePreview = {
   blockedReason?: string
 }
 
-export type SessionMutationResult = { message: string }
+export type SessionMutationResult = { message: string; pending?: boolean }
 
 export type PageResult<T> = {
   items: T[]
@@ -428,8 +431,17 @@ export type RepairTarget = {
   count: number
 }
 
+export type SessionRepairPreview = {
+  targetProvider: string
+  count: number
+  modelResetCount: number
+  scopeKey: string
+}
+
 export type RepairScan = {
+  previousRepairNotice?: string | null
   currentProvider: string
+  repairCount: number
   targets: RepairTarget[]
   rolloutFiles: number
   sessionMetaCount: number
@@ -482,6 +494,19 @@ export type ProxyImportResult = {
   detectedFormats: string[]
 }
 
+export type ConnectionIdentity = {
+  kind: "account" | "provider"
+  id: string
+  name: string
+  accountId?: string
+  baseUrl?: string
+  email?: string
+  remark?: string
+}
+export type ConnectionConfirmation = {
+  targets: ConnectionIdentity[]
+  active?: ConnectionIdentity
+}
 export type ProviderOverview = {
   providers: Provider[]
   officialAccounts: OfficialAccountView[]
@@ -498,6 +523,7 @@ export type DeviceAuthorization = {
 export type DeviceAuthPollResult =
   | { status: "pending" }
   | { status: "expired" }
+  | { status: "failed"; message: string }
   | {
       status: "complete"
       account: OfficialAccountView
@@ -579,8 +605,8 @@ export type SupportDiagnostics = {
       eventCount?: number
       cursorCount?: number
     }
-    sessionDatabaseCount: number
-    indexedSessionCount: number
+    sessionDatabaseCount: number | null
+    indexedSessionCount: number | null
   }
   network: {
     environmentProxyConfigured: boolean
@@ -597,9 +623,10 @@ export type SupportDiagnostics = {
 
 export type CodexAppSetting = {
   /** 手动配置的 Codex 应用路径（.app 目录或可执行文件） */
-  configured?: string
-  /** 实际检测到的 Codex 应用路径 */
-  detected?: string
+  configured?: string | null
+  configuredValid?: boolean
+  /** 启动时实际使用的程序路径，优先采用有效手动配置 */
+  detected?: string | null
 }
 
 export type ProviderModelsDevMeta = {
@@ -615,7 +642,17 @@ export type ProviderModelsDevMeta = {
   }> | null
 }
 
+type UnlockState =
+  | "official"
+  | "empty"
+  | "idle"
+  | "active"
+  | "waiting"
+  | "unconfirmed"
+  | "debug_failed"
+  | "unlock_failed"
 export type ModelUnlockStatus = {
+  state?: UnlockState
   appFound: boolean
   appRunning: boolean
   debugPort?: number
@@ -626,6 +663,8 @@ export type ModelUnlockStatus = {
 }
 
 export type ModelUnlockResult = {
+  state?: UnlockState
+  launch?: "manual" | "reused" | "launched"
   port: number
   injected: boolean
   modelCount: number

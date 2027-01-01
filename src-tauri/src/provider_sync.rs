@@ -1,5 +1,8 @@
 use crate::{
-    models::{AppError, DatabaseScan, RepairResult, RepairScan, RepairTarget, SessionSummary},
+    models::{
+        AppError, DatabaseScan, RepairResult, RepairScan, RepairTarget, SessionRepairPreview,
+        SessionSummary,
+    },
     platform,
     storage::{
         ConditionalWrite, FileCheck, UnfinishedFilePublication, atomic_write, conditional_publish,
@@ -111,7 +114,7 @@ impl SessionRoutingTarget {
 pub struct SessionScope {
     roots: HashMap<String, bool>,
     eligible: HashSet<String>,
-    eligible_rollouts: HashSet<PathBuf>,
+    eligible_rollouts: HashMap<PathBuf, String>,
 }
 
 impl SessionScope {
@@ -125,7 +128,7 @@ impl SessionScope {
     }
 
     fn rollout_is_eligible(&self, path: &Path) -> bool {
-        self.eligible_rollouts.contains(path)
+        self.eligible_rollouts.contains_key(path)
     }
 
     fn eligible_ids(&self) -> Vec<&str> {
@@ -249,7 +252,7 @@ fn complete_session_scope(
     let eligible_rollouts = facts
         .rollout_ids
         .into_iter()
-        .filter_map(|(path, id)| eligible.contains(&id).then_some(path))
+        .filter(|(_, id)| eligible.contains(id))
         .collect();
     Ok(SessionScope {
         roots: facts.roots,
@@ -524,8 +527,10 @@ pub fn scan(codex_home: &Path) -> RepairScan {
         Ok(scope) => scope,
         Err(error) => {
             return RepairScan {
+                previous_repair_notice: None,
                 current_provider: configured_provider(codex_home),
                 targets: vec![],
+                repair_count: 0,
                 rollout_files: 0,
                 session_meta_count: 0,
                 databases: vec![],
@@ -538,13 +543,17 @@ pub fn scan(codex_home: &Path) -> RepairScan {
         .filter(|path| scope.rollout_is_eligible(path))
         .collect::<Vec<_>>();
     let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut counts = BTreeMap::<String, usize>::new();
+    let mut counts = BTreeMap::<String, HashSet<String>>::new();
+    let current_provider = configured_provider(codex_home);
     let mut session_meta_count = 0;
     for path in &rollouts {
-        match rollout_provider(path) {
+        match rollout_provider(path, &current_provider) {
             Ok(Some(provider)) => {
                 session_meta_count += 1;
-                *counts.entry(provider.clone()).or_default() += 1;
+                counts
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(scope.eligible_rollouts[path].clone());
                 providers
                     .entry(provider)
                     .or_default()
@@ -559,11 +568,13 @@ pub fn scan(codex_home: &Path) -> RepairScan {
         }
     }
     let mut database_scans = vec![];
+    let mut model_overrides = HashSet::new();
     for path in databases {
         match inspect_database(&path, &scope) {
             Ok(Some(inspection)) => {
-                for (provider, provider_count) in &inspection.providers {
-                    *counts.entry(provider.clone()).or_default() += *provider_count as usize;
+                model_overrides.extend(inspection.model_overrides);
+                for (provider, ids) in inspection.providers {
+                    counts.entry(provider.clone()).or_default().extend(ids);
                     providers
                         .entry(provider.clone())
                         .or_default()
@@ -584,17 +595,28 @@ pub fn scan(codex_home: &Path) -> RepairScan {
         }
     }
     finish_warnings(&mut warnings, omitted_warnings);
-    let current_provider = configured_provider(codex_home);
     providers
         .entry(current_provider.clone())
         .or_default()
         .insert("config".into());
+    let mut affected = counts
+        .iter()
+        .filter(|(id, _)| *id != &current_provider)
+        .flat_map(|(_, ids)| ids)
+        .collect::<HashSet<_>>();
+    // A model override by itself isn't a routing problem. When repair is
+    // offered, include the other sessions whose model the same write resets.
+    if !affected.is_empty() {
+        affected.extend(&model_overrides);
+    }
     RepairScan {
+        previous_repair_notice: None,
+        repair_count: affected.len(),
         current_provider: current_provider.clone(),
         targets: providers
             .into_iter()
             .map(|(id, sources)| {
-                let count = counts.get(&id).copied().unwrap_or(0);
+                let count = counts.get(&id).map_or(0, HashSet::len);
                 RepairTarget {
                     current: id == current_provider,
                     id,
@@ -611,15 +633,21 @@ pub fn scan(codex_home: &Path) -> RepairScan {
 }
 
 pub fn configured_provider(codex_home: &Path) -> String {
-    fs::read_to_string(codex_home.join("config.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|doc| {
-            doc.get("model_provider")
-                .and_then(toml_edit::Item::as_str)
-                .map(normalize_provider)
-        })
-        .unwrap_or_else(|| "openai".into())
+    checked_provider(codex_home).unwrap_or_else(|_| "openai".into())
+}
+
+pub(crate) fn checked_provider(home: &Path) -> Result<String, AppError> {
+    let config = crate::codex::read_config_document(home)?;
+    Ok(normalize_provider(provider_name(&config)?))
+}
+
+fn provider_name(config: &toml_edit::DocumentMut) -> Result<&str, AppError> {
+    match config.get("model_provider") {
+        Some(item) => item
+            .as_str()
+            .ok_or_else(|| AppError::InvalidConfig("无法识别当前提供方，请检查配置。".into())),
+        None => Ok("openai"),
+    }
 }
 
 pub fn normalize_provider(value: &str) -> String {
@@ -665,6 +693,7 @@ pub(crate) fn repair_with_guard_with_paths(
     repair_with_guard_with_paths_for_app(codex_home, target, None, may_write)
 }
 
+#[cfg(test)]
 /// 与 [`repair_with_guard_with_paths`] 相同，但为历史迁移器指定 Codex Desktop
 /// 的配置路径，避免自定义安装回退到 PATH 中的其他 CLI。
 pub(crate) fn repair_with_guard_with_paths_for_app(
@@ -740,6 +769,7 @@ pub(crate) fn repair_after_connection_switch_preserving_history_with_guard_at_wi
     )
 }
 
+#[cfg(test)]
 /// 与 [`repair_after_connection_switch_preserving_history_with_guard_at_with_paths`] 相同，
 /// 但历史迁移器将使用传入的已配置 Codex Desktop 路径定位内置 CLI。
 pub(crate) fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app(
@@ -772,7 +802,7 @@ pub(crate) fn repair_after_connection_switch_with_commit(
     repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
         codex_home,
         target,
-        manifest_path,
+        RepairRequest::Activation(manifest_path),
         configured_app,
         may_write,
         finish,
@@ -816,7 +846,7 @@ fn repair_after_connection_switch_preserving_history_with_test_hooks(
     repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
         codex_home,
         target,
-        manifest_path,
+        RepairRequest::Activation(manifest_path),
         configured_app,
         may_write,
         || Ok(()),
@@ -824,24 +854,192 @@ fn repair_after_connection_switch_preserving_history_with_test_hooks(
     )
 }
 
-fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
-    codex_home: &Path,
+#[derive(PartialEq, Eq)]
+struct DatabaseChange {
+    id: String,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+struct DatabasePlan {
+    path: PathBuf,
+    changes: Vec<DatabaseChange>,
+    expected_hash: String,
+}
+
+enum RepairRequest<'a> {
+    Activation(Option<&'a Path>),
+    Confirmed { key: &'a str, connection: [u8; 32] },
+}
+
+struct RepairPlan {
+    scope: SessionScope,
+    all_databases: Vec<PathBuf>,
+    databases: BTreeMap<PathBuf, RepairDatabase>,
+    result: RepairResult,
+    worker_count: usize,
+    repair_plans: Vec<RolloutPlan>,
+    cached_entries: Vec<SessionRepairManifestEntry>,
+    recorded: Vec<RecordedRollout>,
+    database_plans: Vec<DatabasePlan>,
+    recovery_plans: Vec<LogicalThreadHistoryRecoveryPlan>,
+    watch_history: bool,
+    history_database_hash: Option<String>,
+}
+
+impl RepairPlan {
+    // Stable order, including physical paths. Never send thread IDs or paths to the webview.
+    fn preview(
+        &self,
+        home: &Path,
+        connection: &[u8; 32],
+    ) -> Result<SessionRepairPreview, AppError> {
+        let target = &self.result.target_provider;
+        if &manual_target_key(home, target)? != connection {
+            return Err(AppError::StaleOperation);
+        }
+        // Clearing an override alone must never offer a manual routing repair.
+        if !self
+            .repair_plans
+            .iter()
+            .any(|plan| matches!(plan, RolloutPlan::Repair { .. }))
+            && !self
+                .database_plans
+                .iter()
+                .flat_map(|db| &db.changes)
+                .any(|change| change.provider.as_deref() != Some(target.as_str()))
+            && self.recovery_plans.is_empty()
+        {
+            return Ok(SessionRepairPreview {
+                target_provider: target.clone(),
+                count: 0,
+                model_reset_count: 0,
+                scope_key: String::new(),
+            });
+        }
+        let mut ids = HashSet::new();
+        let mut model_resets = HashSet::new();
+        let mut digest = Sha256::new();
+        let mut add = |value: &[u8]| {
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value);
+        };
+        add(home.as_os_str().as_encoded_bytes());
+        add(target.as_bytes());
+        add(connection);
+        for plan in &self.repair_plans {
+            if let RolloutPlan::Repair {
+                path,
+                original_sha256,
+                ..
+            } = plan
+            {
+                let id = &self.scope.eligible_rollouts[path];
+                ids.insert(id.as_str());
+                add(b"rollout");
+                add(path.as_os_str().as_encoded_bytes());
+                add(id.as_bytes());
+                add(original_sha256.as_bytes());
+            }
+        }
+        for db in &self.database_plans {
+            add(b"sqlite");
+            add(db.path.as_os_str().as_encoded_bytes());
+            add(&(db.changes.len() as u64).to_le_bytes());
+            for change in &db.changes {
+                ids.insert(change.id.as_str());
+                add(change.id.as_bytes());
+                if change.model.is_some() {
+                    model_resets.insert(change.id.as_str());
+                }
+                for field in [&change.provider, &change.model] {
+                    add(&[u8::from(field.is_some())]);
+                    if let Some(value) = field {
+                        add(value.as_bytes());
+                    }
+                }
+            }
+        }
+        for group in &self.recovery_plans {
+            ids.insert(group.logical_thread_id.as_str());
+            add(b"history-group");
+            add(group.logical_thread_id.as_bytes());
+            for rollout in &group.rollouts {
+                add(b"history");
+                add(rollout.path.as_os_str().as_encoded_bytes());
+                add(rollout.original_sha256.as_bytes());
+            }
+        }
+        Ok(SessionRepairPreview {
+            target_provider: target.clone(),
+            count: ids.len(),
+            model_reset_count: model_resets.len(),
+            scope_key: format!("{:x}", digest.finalize()),
+        })
+    }
+}
+
+// Distinct services share the "custom" routing key. Only include their
+// identity in the opaque confirmation digest, never in the IPC payload.
+fn manual_target_key(home: &Path, target: &str) -> Result<[u8; 32], AppError> {
+    let config = crate::codex::read_config_document(home)?;
+    let raw = provider_name(&config)?;
+    if target != normalize_provider(raw) {
+        return Err(AppError::InvalidConfig(
+            "当前提供方已变化，请刷新并重新确认。".into(),
+        ));
+    }
+    let mut digest = Sha256::new();
+    digest.update(raw.as_bytes());
+    digest.update([0]);
+    if let Some(service) = config.get("model_providers").and_then(|t| t.get(raw)) {
+        digest.update(service.to_string().as_bytes());
+    }
+    digest.update([0]);
+    match fs::File::open(home.join("auth.json")) {
+        Ok(file) => digest.update(sha256_reader(file)?.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(digest.finalize().into())
+}
+
+pub(crate) fn prepare_manual_repair(
+    home: &Path,
     target: &str,
-    manifest_path: Option<&Path>,
+) -> Result<SessionRepairPreview, AppError> {
+    let connection = manual_target_key(home, target)?;
+    let plan = plan_repair(home, target, SessionRepairManifest::default())?;
+    plan.preview(home, &connection)
+}
+
+pub(crate) fn repair_confirmed(
+    home: &Path,
+    target: &str,
+    key: &str,
     configured_app: Option<&str>,
     mut may_write: impl FnMut() -> Result<bool, AppError>,
-    finish: impl FnOnce() -> Result<(), AppError>,
-    #[cfg(test)] (mut test_hook, migration_runner): (
-        Option<&mut RepairTestHook<'_>>,
-        Option<MigrationTestRunner>,
-    ),
 ) -> Result<(RepairResult, Vec<PathBuf>), AppError> {
-    let started = Instant::now();
-    let target = SessionRoutingTarget::parse(target)?;
-    let target_provider = target.provider();
-    #[cfg(target_os = "macos")]
-    crate::storage::recover_interrupted_writes(codex_home, || Ok(may_write()?))?;
-    let manifest = load_manifest(manifest_path);
+    let connection = manual_target_key(home, target)?;
+    repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
+        home,
+        target,
+        RepairRequest::Confirmed { key, connection },
+        configured_app,
+        || Ok(may_write()? && connection == manual_target_key(home, target)?),
+        || Ok(()),
+        #[cfg(test)]
+        (None, None),
+    )
+}
+
+// Manual previews share the exact read-only preflight with the writer, including
+// non-header provider fields, model resets and paginated history recovery.
+fn plan_repair(
+    codex_home: &Path,
+    target_provider: &str,
+    manifest: SessionRepairManifest,
+) -> Result<RepairPlan, AppError> {
     let all_rollouts = rollout_candidates(codex_home, true)?;
     let all_databases = database_candidates(codex_home, true)?;
     let (scope, mut databases) = repair_scope(codex_home, &all_databases, &all_rollouts)
@@ -850,7 +1048,6 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
         .into_iter()
         .filter(|path| scope.rollout_is_eligible(path))
         .collect::<Vec<_>>();
-    let mut affected_paths: Vec<PathBuf> = Vec::new();
     let mut result = RepairResult {
         target_provider: target_provider.to_owned(),
         files_scanned: rollouts.len(),
@@ -948,10 +1145,16 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
         }
     }
 
-    let mut database_plans: Vec<(PathBuf, usize, String)> = Vec::new();
+    let mut database_plans = Vec::new();
     for (path, database) in &databases {
         match preflight_database(&database.connection, target_provider, &scope) {
-            Ok(rows) if rows > 0 => database_plans.push((path.clone(), rows, file_sha256(path)?)),
+            Ok(changes) if !changes.is_empty() => {
+                database_plans.push(DatabasePlan {
+                    path: path.clone(),
+                    changes,
+                    expected_hash: file_sha256(path)?,
+                });
+            }
             Ok(_) => {}
             Err(error) => {
                 return Err(AppError::Internal(format!(
@@ -988,11 +1191,77 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
     }
     let history_database = codex_home.join(THREAD_HISTORY_FILE);
     let history_exists = databases.contains_key(&history_database);
-    let mut expected_history = (!length_changing_rollouts.is_empty())
-        .then_some((history_database.as_path(), history_exists));
+    let watch_history = !length_changing_rollouts.is_empty();
     let history_database_hash = (history_exists && !recovery_plans.is_empty())
         .then(|| file_sha256(&history_database))
         .transpose()?;
+    Ok(RepairPlan {
+        scope,
+        all_databases,
+        databases,
+        result,
+        worker_count,
+        repair_plans,
+        cached_entries,
+        recorded,
+        database_plans,
+        recovery_plans,
+        watch_history,
+        history_database_hash,
+    })
+}
+
+fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
+    codex_home: &Path,
+    target: &str,
+    request: RepairRequest<'_>,
+    configured_app: Option<&str>,
+    mut may_write: impl FnMut() -> Result<bool, AppError>,
+    finish: impl FnOnce() -> Result<(), AppError>,
+    #[cfg(test)] (mut test_hook, migration_runner): (
+        Option<&mut RepairTestHook<'_>>,
+        Option<MigrationTestRunner>,
+    ),
+) -> Result<(RepairResult, Vec<PathBuf>), AppError> {
+    let started = Instant::now();
+    let target = SessionRoutingTarget::parse(target)?;
+    let target_provider = target.provider();
+    #[cfg(target_os = "macos")]
+    crate::storage::recover_interrupted_writes(codex_home, || Ok(may_write()?))?;
+    // A manual confirmation must not reuse a cached match from a different scan.
+    let manifest = match request {
+        RepairRequest::Activation(path) => load_manifest(path),
+        RepairRequest::Confirmed { .. } => SessionRepairManifest::default(),
+    };
+    let plan = plan_repair(codex_home, target_provider, manifest)?;
+    if let RepairRequest::Confirmed { key, connection } = request {
+        let preview = plan.preview(codex_home, &connection)?;
+        if preview.count == 0 || preview.scope_key != key {
+            return Err(AppError::InvalidConfig(
+                "会话修复范围已变化，请刷新并重新确认。".into(),
+            ));
+        }
+    }
+    let RepairPlan {
+        scope,
+        all_databases,
+        databases,
+        mut result,
+        worker_count,
+        mut repair_plans,
+        cached_entries,
+        recorded,
+        database_plans,
+        recovery_plans,
+        watch_history,
+        history_database_hash,
+    } = plan;
+    let history_database = codex_home.join(THREAD_HISTORY_FILE);
+    let mut expected_history = watch_history.then_some((
+        history_database.as_path(),
+        databases.contains_key(&history_database),
+    ));
+    let mut affected_paths = Vec::new();
     // ---- 执行阶段：备份 + 写入，任一步失败整体回滚 ----
     if !repair_plans.is_empty() || !database_plans.is_empty() || !recovery_plans.is_empty() {
         if !may_write()? {
@@ -1025,7 +1294,12 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 #[cfg(test)]
                 run_repair_test_hook(&mut test_hook, RepairTestStage::AfterBackup(path.clone()))?;
             }
-            for (path, _, expected_hash) in &database_plans {
+            for DatabasePlan {
+                path,
+                expected_hash,
+                ..
+            } in &database_plans
+            {
                 if &file_sha256(path)? != expected_hash {
                     anyhow::bail!(
                         "Codex 正在更新会话数据库 {}，切换已终止并回滚。",
@@ -1139,7 +1413,12 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                 result.session_meta_updated += meta_count;
                 affected_paths.push(path);
             }
-            for (path, expected_rows, expected_hash) in &database_plans {
+            for DatabasePlan {
+                path,
+                changes,
+                expected_hash,
+            } in &database_plans
+            {
                 if !may_write()? {
                     anyhow::bail!("Codex 已重新运行或修复目标已变化，切换已终止并回滚。");
                 }
@@ -1159,7 +1438,7 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
                     path,
                     target_provider,
                     &scope,
-                    *expected_rows,
+                    changes,
                     &mut may_write,
                 )?;
                 written_paths.insert(path.clone(), RepairWrite::Database);
@@ -1437,6 +1716,10 @@ fn repair_after_connection_switch_preserving_history_with_guard_at_with_paths_fo
             .collect()
     });
     next_manifest.entries.extend(entries);
+    let manifest_path = match request {
+        RepairRequest::Activation(path) => path,
+        RepairRequest::Confirmed { .. } => None,
+    };
     save_manifest(manifest_path, &next_manifest);
 
     // Publication can carry a durability warning after its name is live.
@@ -1592,15 +1875,28 @@ struct SessionRepairManifest {
     entries: Vec<SessionRepairManifestEntry>,
 }
 
-fn default_manifest_path() -> PathBuf {
-    crate::storage::data_root().join("session_repair_manifest.json")
+// Unit tests only use an explicitly supplied manifest. Never read or publish
+// the user's cache from a test with a temporary CODEX_HOME.
+fn manifest_path(path: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        path.map(Path::to_owned)
+    }
+    #[cfg(not(test))]
+    {
+        Some(
+            path.map(Path::to_owned).unwrap_or_else(|| {
+                crate::storage::data_root().join("session_repair_manifest.json")
+            }),
+        )
+    }
 }
 
-fn load_manifest(manifest_path: Option<&Path>) -> SessionRepairManifest {
-    match manifest_path {
-        Some(path) => load_manifest_at(path),
-        None => load_manifest_at(&default_manifest_path()),
-    }
+fn load_manifest(path: Option<&Path>) -> SessionRepairManifest {
+    manifest_path(path)
+        .as_deref()
+        .map(load_manifest_at)
+        .unwrap_or_default()
 }
 
 fn load_manifest_at(path: &Path) -> SessionRepairManifest {
@@ -1611,10 +1907,20 @@ fn load_manifest_at(path: &Path) -> SessionRepairManifest {
         .unwrap_or_default()
 }
 
-fn save_manifest(manifest_path: Option<&Path>, manifest: &SessionRepairManifest) {
-    match manifest_path {
-        Some(path) => save_manifest_at(path, manifest),
-        None => save_manifest_at(&default_manifest_path(), manifest),
+fn save_manifest(path: Option<&Path>, manifest: &SessionRepairManifest) {
+    if let Some(path) = manifest_path(path) {
+        save_manifest_at(&path, manifest);
+    }
+}
+
+fn external_sqlite_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from)
     }
 }
 
@@ -2847,7 +3153,7 @@ fn cancel_migration_reads(
 }
 
 fn ensure_migration_uses_backed_up_databases(codex_home: &Path) -> anyhow::Result<()> {
-    if std::env::var_os("CODEX_SQLITE_HOME").is_some() {
+    if external_sqlite_home().is_some() {
         anyhow::bail!(
             "检测到 CODEX_SQLITE_HOME；当前恢复仅备份 CODEX_HOME 内 SQLite，拒绝向未计划数据库迁移"
         );
@@ -2994,6 +3300,7 @@ fn codex_history_migration_command(
         .map_err(|error| anyhow::anyhow!("无法启动 Codex 历史迁移器：{error}"))?;
     command
         .env("CODEX_HOME", codex_home)
+        .env_remove("CODEX_SQLITE_HOME")
         .current_dir(codex_home)
         .arg("migrate-rollouts")
         .arg("--apply")
@@ -3335,91 +3642,112 @@ impl RepairDatabase {
     }
 }
 
-// NTFS directory enumeration can briefly expose a second temporary name even
-// after deletion has succeeded and opening that name reports NotFound. Check
-// only directories affected by this batch. Never unlink these names ourselves.
+// On Windows another directory entry can appear after a successful unlink.
+// Input names are ASCII-folded. Match SQLite sidecars and the second name of
+// a displaced file, never a single unregistered .tmp (possibly a backup).
+#[cfg(windows)]
+fn windows_secondary_temp_target(name: &str) -> Option<&str> {
+    let base = name.strip_suffix(".tmp")?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        if let Some(db) = base.strip_suffix(suffix) {
+            return Some(db);
+        }
+    }
+    let (file, id) = base
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .rsplit_once('.')?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(file)
+}
+
+// Observe only this batch. Never unlink a name that may now have a new owner.
 #[cfg(windows)]
 pub(crate) fn wait_for_windows_repair_cleanup<'a>(
     targets: impl IntoIterator<Item = &'a Path>,
 ) -> std::io::Result<Option<PathBuf>> {
-    poll_windows_repair_cleanup(targets, |directory, targets| {
-        for item in fs::read_dir(directory)? {
-            let item = item?;
-            let name = item.file_name().to_string_lossy().to_ascii_lowercase();
-            let Some(base) = name.strip_suffix(".tmp") else {
-                continue;
-            };
-            let journal = ["-journal", "-wal", "-shm"].iter().any(|suffix| {
-                base.strip_suffix(suffix)
-                    .is_some_and(|db| targets.contains(db))
-            });
-            // A single .tmp may also be an intentionally preserved backup.
-            // Check only the exact stage names registered by this batch.
-            if targets.contains(&name) {
-                return Ok(Some(item.path()));
-            }
-            let displaced = base
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".tmp"))
-                .and_then(|name| name.rsplit_once('.'))
-                .is_some_and(|(file, id)| {
-                    id.len() == 32
-                        && id.bytes().all(|b| b.is_ascii_hexdigit())
-                        && targets.contains(file)
-                });
-            if journal || displaced {
-                return Ok(Some(item.path()));
-            }
+    poll_windows_repair_cleanup(targets, scan_windows_repair_directory)
+}
+
+#[cfg(windows)]
+fn scan_windows_repair_directory(
+    directory: &Path,
+    targets: &HashSet<String>,
+) -> std::io::Result<Option<PathBuf>> {
+    for item in fs::read_dir(directory)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with(".tmp") {
+            continue;
         }
-        Ok(None)
-    })
+        if targets.contains(&name)
+            || windows_secondary_temp_target(&name).is_some_and(|file| targets.contains(file))
+        {
+            return Ok(Some(item.path()));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(windows)]
 fn poll_windows_repair_cleanup<'a>(
     targets: impl IntoIterator<Item = &'a Path>,
-    mut scan: impl FnMut(&Path, &HashSet<String>) -> std::io::Result<Option<PathBuf>>,
+    scan: impl FnMut(&Path, &HashSet<String>) -> std::io::Result<Option<PathBuf>>,
 ) -> std::io::Result<Option<PathBuf>> {
-    let mut directories: HashMap<&Path, (HashSet<String>, u8)> = HashMap::new();
+    poll_cleanup_with(targets, scan, cleanup_backoff())
+}
+
+#[cfg(windows)]
+fn cleanup_backoff() -> impl FnMut() -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut delay = Duration::from_millis(5);
+    move || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(80));
+        true
+    }
+}
+
+#[cfg(windows)]
+fn poll_cleanup_with<'a>(
+    targets: impl IntoIterator<Item = &'a Path>,
+    mut scan: impl FnMut(&Path, &HashSet<String>) -> std::io::Result<Option<PathBuf>>,
+    mut wait: impl FnMut() -> bool,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut directories: HashMap<&Path, HashSet<String>> = HashMap::new();
     for path in targets {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             directories
                 .entry(parent)
                 .or_default()
-                .0
                 .insert(name.to_string_lossy().to_ascii_lowercase());
         }
     }
     if directories.is_empty() {
         return Ok(None);
     }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    // A delayed name can appear after the first empty enumeration. Require
-    // two consecutive clear scans per directory within the same batch budget.
+    // A secondary name can appear in a previously clear directory while
+    // another one is still draining. Confirm two clear sweeps of the batch.
     std::thread::sleep(Duration::from_millis(50));
-    let mut delay = Duration::from_millis(5);
+    let mut previous_clear = false;
     loop {
         let mut pending = None;
-        for (directory, (targets, clear)) in &mut directories {
+        for (directory, targets) in &directories {
             if let Some(path) = scan(directory, targets)? {
-                *clear = 0;
                 pending = Some(path);
-            } else {
-                *clear += 1;
             }
         }
-        directories.retain(|_, (_, clear)| *clear < 2);
-        if directories.is_empty() {
+        if previous_clear && pending.is_none() {
             return Ok(None);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        // A slow first enumeration can consume the wait budget. In that
-        // case confirm a clear result immediately, without another sleep.
-        if remaining.is_zero() && pending.is_some() {
+        previous_clear = pending.is_none();
+        // Confirm even a slow first clear pass, without sleeping past the deadline.
+        if !wait() && pending.is_some() {
             return Ok(pending);
         }
-        std::thread::sleep(delay.min(remaining));
-        delay = (delay * 2).min(Duration::from_millis(80));
     }
 }
 
@@ -3682,7 +4010,7 @@ impl RepairBackup {
 
 fn verify_repair_commit(
     writes: &HashMap<PathBuf, RepairWrite>,
-    database_plans: &[(PathBuf, usize, String)],
+    database_plans: &[DatabasePlan],
     target: &str,
     scope: &SessionScope,
     backup: &RepairBackup,
@@ -3703,7 +4031,7 @@ fn verify_repair_commit(
         );
         Ok(())
     })?;
-    for (path, _, _) in database_plans {
+    for DatabasePlan { path, .. } in database_plans {
         let db = backup
             .databases
             .get(path)
@@ -3844,32 +4172,6 @@ fn verify_database_route(
     Ok(())
 }
 
-fn eligible_database_ids(
-    db: &Connection,
-    table: &str,
-    id_column: &str,
-    scope: &SessionScope,
-) -> anyhow::Result<Vec<String>> {
-    let mut output = Vec::new();
-    for ids in scope.eligible_ids().chunks(900) {
-        if ids.is_empty() {
-            continue;
-        }
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("SELECT {id_column} FROM {table} WHERE {id_column} IN ({placeholders})");
-        let mut statement = db.prepare(&sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            row.get::<_, String>(0)
-        })?;
-        for row in rows {
-            output.push(row?);
-        }
-    }
-    Ok(output)
-}
-
 fn eligible_database_changes(
     db: &Connection,
     table: &str,
@@ -3877,8 +4179,9 @@ fn eligible_database_changes(
     has_model: bool,
     target: &str,
     scope: &SessionScope,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<DatabaseChange>> {
     let mut output = Vec::new();
+    let model_column = if has_model { "model" } else { "NULL" };
     let model_change = if has_model {
         " OR model IS NOT NULL"
     } else {
@@ -3892,13 +4195,19 @@ fn eligible_database_changes(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT {id_column} FROM {table} WHERE (COALESCE(model_provider,'')<>?1{model_change}) AND {id_column} IN ({placeholders})"
+            "SELECT {id_column}, model_provider, {model_column} FROM {table} WHERE (COALESCE(model_provider,'')<>?1{model_change}) AND {id_column} IN ({placeholders}) ORDER BY {id_column}"
         );
         let mut params = Vec::<&dyn rusqlite::ToSql>::with_capacity(ids.len() + 1);
         params.push(&target);
         params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
         let mut statement = db.prepare(&sql)?;
-        let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map(params.as_slice(), |row| {
+            Ok(DatabaseChange {
+                id: row.get(0)?,
+                provider: row.get(1)?,
+                model: row.get(2)?,
+            })
+        })?;
         for row in rows {
             output.push(row?);
         }
@@ -3910,14 +4219,14 @@ fn preflight_database(
     db: &Connection,
     target: &str,
     scope: &SessionScope,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Vec<DatabaseChange>> {
     let Some((table, id, columns)) = session_table(db, true)? else {
         anyhow::bail!("未知的 Codex 会话数据库结构（未找到 threads/local_thread_catalog 表）");
     };
     if !columns.contains("model_provider") {
         anyhow::bail!("会话数据库格式不受支持，缺少 model_provider 列");
     }
-    Ok(eligible_database_changes(db, table, id, columns.contains("model"), target, scope)?.len())
+    eligible_database_changes(db, table, id, columns.contains("model"), target, scope)
 }
 
 fn repair_database_commit(
@@ -3925,7 +4234,7 @@ fn repair_database_commit(
     path: &Path,
     target: &str,
     scope: &SessionScope,
-    expected_rows: usize,
+    expected: &[DatabaseChange],
     may_write: &mut impl FnMut() -> Result<bool, AppError>,
 ) -> anyhow::Result<usize> {
     let transaction = database
@@ -3939,9 +4248,17 @@ fn repair_database_commit(
         anyhow::bail!("会话数据库格式不受支持，缺少 model_provider 列");
     }
     let clears_model = columns.contains("model");
-    let ids = eligible_database_changes(&transaction, table, id, clears_model, target, scope)?;
+    let changes = eligible_database_changes(&transaction, table, id, clears_model, target, scope)?;
+    let expected_rows = expected.len();
+    if changes != expected {
+        anyhow::bail!(
+            "会话数据库 {} 在提交期间发生并发变化（预期更新 {expected_rows} 行，实际 {} 行）",
+            path.display(),
+            changes.len()
+        );
+    }
     let mut rows = 0;
-    for ids in ids.chunks(900) {
+    for ids in changes.chunks(900) {
         if !may_write()? {
             anyhow::bail!("Codex 已重新运行或修复目标已变化，切换已终止并回滚。");
         }
@@ -3959,7 +4276,7 @@ fn repair_database_commit(
         );
         let mut params = Vec::<&dyn rusqlite::ToSql>::with_capacity(ids.len() + 1);
         params.push(&target);
-        params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        params.extend(ids.iter().map(|change| &change.id as &dyn rusqlite::ToSql));
         rows += transaction.execute(&sql, params.as_slice())?;
     }
     if !may_write()? {
@@ -4040,6 +4357,7 @@ fn check_database_versions(
     Ok(())
 }
 
+#[cfg(test)]
 fn repair_with_history_mode_and_guard_with_paths(
     codex_home: &Path,
     target: &str,
@@ -4506,7 +4824,7 @@ fn database_candidates(home: &Path, strict: bool) -> anyhow::Result<Vec<PathBuf>
     if !strict || default.try_exists()? {
         roots.insert(default);
     }
-    roots.extend(std::env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from));
+    roots.extend(external_sqlite_home());
     let configured = configured_sqlite_home(home, strict);
     roots.extend(if strict {
         configured?
@@ -4576,7 +4894,7 @@ fn repair_database(
         );
         let mut params = Vec::<&dyn rusqlite::ToSql>::with_capacity(ids.len() + 1);
         params.push(&target);
-        params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        params.extend(ids.iter().map(|change| &change.id as &dyn rusqlite::ToSql));
         rows += transaction.execute(&sql, params.as_slice())?;
     }
     if !may_write()? {
@@ -4600,35 +4918,51 @@ fn inspect_database(
     if !columns.contains("model_provider") {
         anyhow::bail!("会话数据库格式不受支持，无法更新归属信息");
     }
-    let ids = eligible_database_ids(&db, table, id, scope)?;
-    let count = ids.len() as u64;
-    let mut providers = BTreeMap::<String, u64>::new();
-    for ids in ids.chunks(900) {
+    let mut count = 0;
+    let mut providers = BTreeMap::<String, Vec<String>>::new();
+    let mut model_overrides = Vec::new();
+    let has_model = if columns.contains("model") {
+        "model IS NOT NULL"
+    } else {
+        "0"
+    };
+    for ids in scope.eligible_ids().chunks(900) {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT model_provider, count(*) FROM {table} WHERE model_provider IS NOT NULL AND {id} IN ({placeholders}) GROUP BY model_provider"
+            "SELECT {id}, COALESCE(model_provider,''), {has_model} FROM {table} WHERE {id} IN ({placeholders})"
         );
         let mut statement = db.prepare(&sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?;
-        for (provider, count) in rows.flatten() {
-            *providers.entry(provider).or_default() += count;
+        for row in rows {
+            let (id, provider, resets_model) = row?;
+            if resets_model {
+                model_overrides.push(id.clone());
+            }
+            count += 1;
+            providers.entry(provider).or_default().push(id);
         }
     }
     Ok(Some(DatabaseInspection {
         schema: table.into(),
         thread_count: count,
-        providers: providers.into_iter().collect(),
+        providers,
+        model_overrides,
     }))
 }
 
 struct DatabaseInspection {
     schema: String,
     thread_count: u64,
-    providers: Vec<(String, u64)>,
+    providers: BTreeMap<String, Vec<String>>,
+    model_overrides: Vec<String>,
 }
 
 fn session_table(
@@ -4672,27 +5006,36 @@ fn choose<'a>(columns: &HashSet<String>, names: &'a [&'a str], fallback: &'a str
         .unwrap_or(fallback)
 }
 
-fn rollout_provider(path: &Path) -> anyhow::Result<Option<String>> {
-    let file_size = fs::metadata(path)?.len();
-    for line in std::io::BufReader::new(fs::File::open(path)?)
-        .take(MAX_ROLLOUT_SCAN_BYTES)
-        .lines()
-    {
-        let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+fn rollout_provider(path: &Path, current: &str) -> anyhow::Result<Option<String>> {
+    let mut reader = BufReader::new(fs::File::open(path)?.take(MAX_ROLLOUT_SCAN_BYTES));
+    for line in reader.by_ref().lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
-        if record.get("type").and_then(Value::as_str) == Some("session_meta") {
-            return Ok(Some(
-                record
-                    .pointer("/payload/model_provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ));
+        if record.get("type").and_then(Value::as_str) != Some("session_meta") {
+            continue;
         }
+        let fields = provider_metadata_fields(&record);
+        anyhow::ensure!(!fields.is_empty(), "session_meta 缺少可识别的提供方");
+        if let Some((_, provider)) = fields.iter().find(|(_, p)| *p != current) {
+            return Ok(Some((*provider).to_owned()));
+        }
+        // Keep browsing bounded. Inspect only records already buffered with
+        // the header. The explicit full check uses the uncached repair planner.
+        for line in reader.buffer().split(|&b| b == b'\n') {
+            let Ok(Some(record)) = routing_record(line) else {
+                continue;
+            };
+            if let Some((_, provider)) = provider_metadata_fields(&record)
+                .into_iter()
+                .find(|(_, p)| *p != current)
+            {
+                return Ok(Some(provider.to_owned()));
+            }
+        }
+        return Ok(Some(current.to_owned()));
     }
-    if file_size > MAX_ROLLOUT_SCAN_BYTES {
+    if reader.get_ref().limit() == 0 && fs::metadata(path)?.len() > MAX_ROLLOUT_SCAN_BYTES {
         anyhow::bail!("前 2 MB 内没有找到会话元数据，已停止继续扫描");
     }
     Ok(None)
@@ -4755,8 +5098,8 @@ mod tests {
         assert_eq!(integrity, "ok", "{}", path.display());
     }
 
-    fn assert_no_repair_residue(home: &Path) {
-        let residue = WalkDir::new(home)
+    fn repair_residue(home: &Path) -> Vec<PathBuf> {
+        WalkDir::new(home)
             .into_iter()
             .map(|entry| entry.expect("无法枚举修复后的目录"))
             .map(|entry| entry.path().to_path_buf())
@@ -4766,7 +5109,50 @@ mod tests {
                     name.contains("pending") || name.ends_with(".tmp")
                 })
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    // A secondary name can first appear *after* the batch check. Only recheck
+    // that race. Pending markers and ordinary stages still fail immediately.
+    #[cfg(windows)]
+    fn confirm_repair_residue(home: &Path, observed: Vec<PathBuf>) -> Vec<PathBuf> {
+        confirm_residue_with(observed, || repair_residue(home), cleanup_backoff())
+    }
+
+    #[cfg(windows)]
+    fn confirm_residue_with(
+        mut observed: Vec<PathBuf>,
+        mut scan: impl FnMut() -> Vec<PathBuf>,
+        mut wait: impl FnMut() -> bool,
+    ) -> Vec<PathBuf> {
+        if observed.is_empty() {
+            return observed;
+        }
+        let mut previous_clear = false;
+        loop {
+            if observed.iter().any(|path| {
+                path.file_name().is_none_or(|name| {
+                    let name = name.to_string_lossy().to_ascii_lowercase();
+                    name.contains("pending") || windows_secondary_temp_target(&name).is_none()
+                })
+            }) || (previous_clear && observed.is_empty())
+            {
+                return observed;
+            }
+            previous_clear = observed.is_empty();
+            let expired = !wait();
+            // The next transient may have a different UUID or even be in another directory.
+            observed = scan();
+            if expired && !observed.is_empty() {
+                return observed;
+            }
+        }
+    }
+
+    fn assert_no_repair_residue(home: &Path) {
+        let residue = repair_residue(home);
+        #[cfg(windows)]
+        let residue = confirm_repair_residue(home, residue);
         assert!(residue.is_empty(), "遗留修复临时文件：{residue:#?}");
     }
 
@@ -5053,13 +5439,14 @@ mod tests {
         let mode = std::env::var("CODEX_TOOLS_PROVIDER_REPAIR_MODE")
             .expect("CODEX_TOOLS_PROVIDER_REPAIR_MODE must be setup or run");
         let scenario = std::env::var("CODEX_TOOLS_PROVIDER_REPAIR_SCENARIO")
-            .expect("CODEX_TOOLS_PROVIDER_REPAIR_SCENARIO must be large or small");
+            .expect("CODEX_TOOLS_PROVIDER_REPAIR_SCENARIO must be large, small or bounded");
         let home = PathBuf::from(
             std::env::var_os("CODEX_TOOLS_PROVIDER_REPAIR_HOME")
                 .expect("CODEX_TOOLS_PROVIDER_REPAIR_HOME must be set"),
         );
         let (file_count, file_bytes) = match scenario.as_str() {
             "large" => (100, 4 * 1024 * 1024),
+            "bounded" => (8, 4 * 1024 * 1024),
             "small" => (10_000, 1024),
             _ => panic!("unknown provider repair scenario: {scenario}"),
         };
@@ -5174,6 +5561,10 @@ mod tests {
     #[cfg(any(windows, unix))]
     fn inherited_migration_pipes_do_not_hold_readers_after_cli_exit() {
         const FIXTURE: &str = "CODEX_TOOLS_PIPE_FIXTURE";
+        const SIGNALS: &str = "CODEX_TOOLS_PIPE_SIGNALS";
+        let signal = |name: &str| {
+            PathBuf::from(std::env::var_os(SIGNALS).expect("fixture signals")).join(name)
+        };
         let fixture = |mode: &str| {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact",
@@ -5184,7 +5575,7 @@ mod tests {
         match std::env::var(FIXTURE).as_deref() {
             Ok("parent") => {
                 // Deliberately exit before the helper that inherited our pipe writers.
-                let holder = if Path::new("silent").exists() {
+                let holder = if signal("silent").exists() {
                     "silent"
                 } else {
                     "holder"
@@ -5196,29 +5587,29 @@ mod tests {
                 // The first write after cancellation must already see closed
                 // readers. Repeated writes could mask a stuck blocking read.
                 let end = Instant::now() + Duration::from_secs(12);
-                while !Path::new("probe").exists() && Instant::now() < end {
+                while !signal("probe").exists() && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 let out = std::io::stdout().write_all(b".\n");
                 let err = std::io::stderr().write_all(b".\n");
                 if out.is_err() && err.is_err() {
-                    fs::write("closed", b"").unwrap();
+                    fs::write(signal("closed"), b"").unwrap();
                 }
-                fs::write("done", b"").unwrap();
+                fs::write(signal("done"), b"").unwrap();
                 return;
             }
             Ok("holder") => {
                 let end = Instant::now() + Duration::from_secs(10);
-                while Instant::now() < end && !Path::new("release").exists() {
+                while Instant::now() < end && !signal("release").exists() {
                     std::thread::sleep(Duration::from_millis(50));
                     let output_closed = std::io::stdout().write_all(b".\n").is_err();
                     let error_closed = std::io::stderr().write_all(&[b'e'; 4096]).is_err();
                     if output_closed && error_closed {
-                        fs::write("closed", b"").unwrap();
+                        fs::write(signal("closed"), b"").unwrap();
                         break;
                     }
                 }
-                fs::write("done", b"").unwrap();
+                fs::write(signal("done"), b"").unwrap();
                 return;
             }
             _ => {}
@@ -5229,7 +5620,10 @@ mod tests {
                 fs::write(temp.path().join("silent"), b"").unwrap();
             }
             let mut command = fixture("parent");
-            command.current_dir(temp.path());
+            // The grandchild deliberately outlives the CLI. On Windows its inherited
+            // working directory stays locked even after it has signalled completion.
+            // Only pass absolute marker paths, never enter the disposable directory.
+            command.env(SIGNALS, temp.path().canonicalize().unwrap());
             let result = migration_output(command, Duration::from_secs(8), 4096);
             fs::write(temp.path().join("probe"), b"").unwrap();
             let until = Instant::now() + Duration::from_secs(2);
@@ -5237,8 +5631,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             fs::write(temp.path().join("release"), b"").unwrap();
+            let complete = temp.path().join("done").is_file();
+            let closed = temp.path().join("closed").is_file();
+            temp.close().expect("remove migration pipe fixture signals");
+            assert!(complete, "helper did not finish, silent={silent}");
             assert!(result.unwrap_err().to_string().contains("管道"));
-            assert!(temp.path().join("closed").is_file(), "silent={silent}");
+            assert!(closed, "silent={silent}");
         }
     }
 
@@ -5461,6 +5859,11 @@ mod tests {
         let path = home.join("sessions/rollout-large.jsonl");
         let header = serde_json::json!({"type":"session_meta","payload":{"id":"large","model_provider":"openai","text":"a".repeat(MAX_ROLLOUT_SCAN_BYTES as usize)}});
         fs::write(&path, header.to_string()).unwrap();
+        fs::write(home.join("config.toml"), "model_provider = 'custom'").unwrap();
+        assert_eq!(scan(home).rollout_files, 0);
+        let preview = prepare_manual_repair(home, "custom").unwrap();
+        assert_eq!(preview.count, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), header.to_string());
         repair(home, "custom").unwrap();
         let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(record["payload"]["model_provider"], "custom");
@@ -6102,6 +6505,165 @@ mod tests {
         assert!(String::from_utf8_lossy(&repaired).contains("\"model_provider\":\"openai\""));
         assert!(String::from_utf8_lossy(&repaired).contains("\"model\":\"custom-model\""));
         assert!(String::from_utf8_lossy(&repaired).contains("msg-keep"));
+    }
+
+    #[test]
+    fn manual_repair_counts_logical_sessions_and_rejects_equal_size_replacements() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = home.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("one.jsonl");
+        let original = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"one\",\"model_provider\":\"custom\"}}\n";
+        fs::write(&file, original).unwrap();
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT);
+            INSERT INTO threads VALUES ('one','custom'),('two','custom'),('three','openai');",
+        )
+        .unwrap();
+        let scan = scan(home);
+        assert_eq!(
+            scan.targets
+                .iter()
+                .find(|t| t.id == "custom")
+                .unwrap()
+                .count,
+            2
+        );
+        assert_eq!(scan.repair_count, 2);
+        let preview = prepare_manual_repair(home, "openai").unwrap();
+        assert_eq!(preview.count, 2);
+        crate::ipc_fixture::assert_keys(&preview, "previewKeys");
+        assert_eq!(preview.target_provider, "openai");
+        assert!(!preview.scope_key.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        db.execute_batch(
+            "UPDATE threads SET model_provider='openai' WHERE id='two';
+            UPDATE threads SET model_provider='custom' WHERE id='three';",
+        )
+        .unwrap();
+        let next = prepare_manual_repair(home, "openai").unwrap();
+        assert_eq!(next.count, 2);
+        assert_ne!(preview.scope_key, next.scope_key);
+        drop(db);
+        let err =
+            repair_confirmed(home, "openai", &preview.scope_key, None, || Ok(true)).unwrap_err();
+        assert!(err.to_string().contains("重新确认"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(prepare_manual_repair(home, "custom").is_err());
+        fs::write(home.join("config.toml"), "model_provider='custom'").unwrap();
+        assert!(repair_confirmed(home, "openai", &next.scope_key, None, || Ok(true)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        fs::write(home.join("config.toml"), "model_provider='openai'").unwrap();
+        let (result, _) =
+            repair_confirmed(home, "openai", &next.scope_key, None, || Ok(true)).unwrap();
+        assert_eq!((result.files_modified, result.rows_updated), (1, 2));
+        assert_eq!(prepare_manual_repair(home, "openai").unwrap().count, 0);
+        assert!(repair_confirmed(home, "openai", &next.scope_key, None, || Ok(true)).is_err());
+        assert_no_repair_residue(home);
+    }
+
+    #[test]
+    fn manual_repair_binds_model_resets_even_when_ids_are_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT, model TEXT);
+             INSERT INTO threads VALUES ('one','custom',NULL), ('two','openai','first');",
+        )
+        .unwrap();
+        let preview = prepare_manual_repair(home, "openai").unwrap();
+        assert_eq!((preview.count, preview.model_reset_count), (2, 1));
+        assert_eq!(scan(home).repair_count, preview.count);
+        db.execute("UPDATE threads SET model='second' WHERE id='two'", [])
+            .unwrap();
+        let changed = prepare_manual_repair(home, "openai").unwrap();
+        assert_ne!(preview.scope_key, changed.scope_key);
+        assert!(repair_confirmed(home, "openai", &preview.scope_key, None, || Ok(true)).is_err());
+        let model: String = db
+            .query_row("SELECT model FROM threads WHERE id='two'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(model, "second");
+        let provider: String = db
+            .query_row(
+                "SELECT model_provider FROM threads WHERE id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(provider, "custom");
+        db.execute("UPDATE threads SET model_provider='openai'", [])
+            .unwrap();
+        assert_eq!(scan(home).repair_count, 0);
+        assert_eq!(prepare_manual_repair(home, "openai").unwrap().count, 0);
+    }
+
+    #[test]
+    fn manual_repair_binds_endpoint_and_identity_through_last_write_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        let service = |host: &str| {
+            format!(
+                "model_provider = 'custom'\n[model_providers.custom]\nbase_url = 'https://{host}.example.test'\n"
+            )
+        };
+        fs::write(&config, service("one")).unwrap();
+        fs::write(&auth, r#"{"account_id":"a"}"#).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        let file = home.join("sessions/one.jsonl");
+        let original =
+            r#"{"type":"session_meta","payload":{"id":"one","model_provider":"openai"}}"#;
+        fs::write(&file, original).unwrap();
+        let key = prepare_manual_repair(home, "custom").unwrap().scope_key;
+        fs::write(&config, service("two")).unwrap();
+        assert!(repair_confirmed(home, "custom", &key, None, || Ok(true)).is_err());
+        fs::write(&config, service("one")).unwrap();
+        fs::write(&auth, r#"{"account_id":"b"}"#).unwrap();
+        assert!(repair_confirmed(home, "custom", &key, None, || Ok(true)).is_err());
+        fs::write(&auth, r#"{"account_id":"a"}"#).unwrap();
+        let mut reached_guard = false;
+        assert!(
+            repair_confirmed(home, "custom", &key, None, || {
+                reached_guard = true;
+                fs::write(&config, service("two"))?;
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(reached_guard);
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn manual_repair_checks_aliases_and_late_settings_without_ambient_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert!(manifest_path(None).is_none());
+        assert!(external_sqlite_home().is_none());
+        fs::create_dir(home.join("sessions")).unwrap();
+        let file = home.join("sessions/one.jsonl");
+        let header =
+            r#"{"type":"session_meta","payload":{"id":"one","model_provider_id":"openai"}}"#;
+        fs::write(&file, header).unwrap();
+        assert_eq!(scan(home).repair_count, 0);
+        for extra in [
+            r#"{"type":"turn_context","payload":{"model_provider_id":"custom"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model_provider":"custom"}}}"#,
+        ] {
+            fs::write(&file, format!("{header}\n{extra}\n")).unwrap();
+            assert_eq!(scan(home).repair_count, 1);
+            assert_eq!(prepare_manual_repair(home, "openai").unwrap().count, 1);
+            let padding = serde_json::json!({"type":"response_item","payload":"x".repeat(65536)});
+            fs::write(&file, format!("{header}\n{padding}\n{extra}\n")).unwrap();
+            assert_eq!(prepare_manual_repair(home, "openai").unwrap().count, 1);
+        }
     }
 
     #[test]
@@ -7079,19 +7641,101 @@ mod tests {
         let delayed =
             target.with_file_name(".ROLLOUT-9.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
         let (mut quiet_scans, mut scans) = (0, 0);
-        let pending = poll_windows_repair_cleanup([quiet, target], |dir, files| {
-            if Some(dir) == quiet.parent() {
-                quiet_scans += 1;
-                return Ok(None);
-            }
-            assert!(files.contains("rollout-9.jsonl"));
-            scans += 1;
-            Ok((scans == 2).then(|| delayed.clone()))
-        })
+        let pending = poll_cleanup_with(
+            [quiet, target],
+            |dir, files| {
+                if Some(dir) == quiet.parent() {
+                    quiet_scans += 1;
+                    return Ok(None);
+                }
+                assert!(files.contains("rollout-9.jsonl"));
+                scans += 1;
+                Ok((scans == 2).then(|| delayed.clone()))
+            },
+            || true,
+        )
         .unwrap();
         assert_eq!(pending, None);
-        assert_eq!(quiet_scans, 2);
+        assert_eq!(quiet_scans, scans);
         assert_eq!(scans, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_rechecks_early_clear_directories_before_finishing_a_batch() {
+        let rollout = Path::new("sessions/rollout-9.jsonl");
+        let db = Path::new("codex/state_5.sqlite");
+        let delayed =
+            rollout.with_file_name(".ROLLOUT-9.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        let journal = db.with_file_name("STATE_5.SQLITE-JOURNAL.tmp");
+        let (mut rollout_scans, mut db_scans) = (0, 0);
+        let mut waits = 0;
+        let pending = poll_cleanup_with(
+            [rollout, db],
+            |dir, _| {
+                if Some(dir) == db.parent() {
+                    db_scans += 1;
+                    return Ok((db_scans <= 2).then(|| journal.clone()));
+                }
+                rollout_scans += 1;
+                Ok((rollout_scans > 2).then(|| delayed.clone()))
+            },
+            || {
+                waits += 1;
+                waits < 3
+            },
+        )
+        .unwrap();
+        assert_eq!(pending, Some(delayed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_rechecks_the_entire_tree_when_a_second_name_appears() {
+        let a = PathBuf::from("a/.ROLLOUT-1.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        let b = PathBuf::from("b/.ROLLOUT-2.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        let mut scans = [vec![], vec![b.clone()], vec![], vec![]].into_iter();
+        assert!(
+            confirm_residue_with(vec![a.clone()], || scans.next().unwrap(), || true).is_empty()
+        );
+        assert!(scans.next().is_none());
+        for path in [
+            PathBuf::from("migration.pending"),
+            PathBuf::from("ordinary.tmp"),
+        ] {
+            assert_eq!(
+                confirm_residue_with(vec![a.clone()], || vec![path.clone()], || true),
+                vec![path]
+            );
+        }
+        assert_eq!(
+            confirm_residue_with(vec![a], || vec![b.clone()], || false),
+            vec![b]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_confirms_late_secondary_names_without_losing_other_residue() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let secondary = home.join(".ROLLOUT-9.JSONL.0123456789ABCDEF0123456789ABCDEF.TMP.tmp");
+        let pending = home.join("migration.pending");
+        let stage = home.join(".rollout-9.jsonl.paginated.tmp");
+        fs::write(&secondary, b"transient").unwrap();
+        let observed = repair_residue(home);
+        assert_eq!(observed, std::slice::from_ref(&secondary));
+        fs::remove_file(&secondary).unwrap();
+        assert!(confirm_repair_residue(home, observed.clone()).is_empty());
+
+        // A different file created between scans must still fail the assertion.
+        fs::write(&pending, b"pending").unwrap();
+        assert_eq!(
+            confirm_repair_residue(home, observed),
+            std::slice::from_ref(&pending)
+        );
+        let ordinary = vec![stage, pending];
+        assert_eq!(confirm_repair_residue(home, ordinary.clone()), ordinary);
     }
 
     #[cfg(windows)]
@@ -7126,21 +7770,41 @@ mod tests {
         fs::write(&unrelated, b"unrelated").unwrap();
         assert!(check().is_none());
         fs::write(&delayed, b"fixture").unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            fs::remove_file(delayed).unwrap();
-        });
-        assert!(check().is_none());
-        release.join().unwrap();
-        let later = permanent.clone();
-        let publish = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            fs::write(later, b"keep").unwrap();
-        });
-        assert_eq!(check(), Some(permanent.clone()));
-        publish.join().unwrap();
+        // Drive the same directory scanner at precise sweep boundaries. A worker
+        // scheduled after both clear sweeps must never publish into a dropped fixture.
+        let mut waits = 0;
+        let observed = poll_cleanup_with(
+            targets.iter().map(PathBuf::as_path),
+            scan_windows_repair_directory,
+            || {
+                waits += 1;
+                if waits == 1 {
+                    fs::remove_file(&delayed).unwrap();
+                }
+                waits < 3
+            },
+        )
+        .unwrap();
+        assert!(observed.is_none());
+        assert_eq!(waits, 2, "one pending and two clear sweeps");
+        let mut published = false;
+        let retained = poll_cleanup_with(
+            targets.iter().map(PathBuf::as_path),
+            scan_windows_repair_directory,
+            || {
+                if published {
+                    return false;
+                }
+                fs::write(&permanent, b"keep").unwrap();
+                published = true;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(retained, Some(permanent.clone()));
         assert_eq!(fs::read(permanent).unwrap(), b"keep");
         assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+        temp.close().unwrap();
     }
 
     #[test]
@@ -7367,7 +8031,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("备份保留在"), "{error}");
-        assert!(fs::read(&rollout).unwrap().ends_with(appended));
+        assert!(recovery_directory.is_some(), "迁移回调没有执行：{error}");
+        assert!(fs::read(&rollout).unwrap().ends_with(appended), "{error}");
         assert_eq!(
             writer
                 .query_row("SELECT note FROM notes", [], |r| r.get::<_, String>(0))
@@ -7529,7 +8194,7 @@ mod tests {
             store.activate(&stored.id).unwrap();
             let manifest = temp.path().join("repair-manifest.json");
             let error = repair_after_connection_switch_preserving_history_with_guard_at_with_paths_for_app_impl(
-                &home, "custom", Some(&manifest), seed_path, || Ok(true),
+                &home, "custom", RepairRequest::Activation(Some(&manifest)), seed_path, || Ok(true),
                 || {
                     assert_ne!(fs::read(&rollout).unwrap(), before);
                     assert!(history.is_file());
@@ -7806,6 +8471,7 @@ mod tests {
                 ".{}.paginated.tmp",
                 rollout.file_name().unwrap().to_string_lossy()
             ));
+            let mut injected = false;
             let mut hook = |stage| {
                 if let RepairTestStage::AfterMigration(staged_home) = stage {
                     let pending = staged_home.join(pending.strip_prefix(&home)?);
@@ -7864,6 +8530,7 @@ mod tests {
                         }
                         _ => unreachable!(),
                     }
+                    injected = true;
                 }
                 Ok(())
             };
@@ -7881,6 +8548,7 @@ mod tests {
                 "{fault} unexpectedly succeeded: {result:#?}"
             );
             let error = result.unwrap_err();
+            assert!(injected, "{fault} 未触发指定的故障：{error}");
 
             assert!(
                 error.to_string().contains("已回滚全部修改"),
@@ -8401,7 +9069,9 @@ mod tests {
 
         let mut scope = SessionScope::default();
         scope.eligible.insert(logical.clone());
-        scope.eligible_rollouts.insert(rollout.clone());
+        scope
+            .eligible_rollouts
+            .insert(rollout.clone(), logical.clone());
         assert!(
             preflight_paginated_history_recovery(
                 &home,
@@ -9086,7 +9756,8 @@ mod tests {
             )
             .unwrap();
         let scope = session_scope(std::slice::from_ref(&database_path), &[]).unwrap();
-        assert_eq!(preflight_database(&database, "custom", &scope).unwrap(), 2);
+        let expected = preflight_database(&database, "custom", &scope).unwrap();
+        assert_eq!(expected.len(), 2);
         database
             .execute(
                 "UPDATE threads SET model_provider='custom' WHERE id='one'",
@@ -9100,7 +9771,7 @@ mod tests {
             &database_path,
             "custom",
             &scope,
-            2,
+            &expected,
             &mut || Ok(true),
         )
         .unwrap_err();
@@ -9126,7 +9797,7 @@ mod tests {
             &database_path,
             "custom",
             &scope,
-            2,
+            &expected,
             &mut || Ok(true),
         )
         .unwrap_err();
@@ -9159,6 +9830,11 @@ mod tests {
             &[first, second],
         )
         .unwrap();
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "CODEX_SQLITE_HOME" && value.is_none())
+        );
         let args = command
             .get_args()
             .filter_map(|arg| arg.to_str())

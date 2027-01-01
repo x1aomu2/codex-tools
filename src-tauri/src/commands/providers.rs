@@ -34,6 +34,15 @@ pub(crate) async fn connections_list(
     store.provider_overview()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedProvider {
+    #[serde(flatten)]
+    provider: ProviderProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_sync: Option<&'static str>,
+}
+
 #[tauri::command]
 pub(crate) async fn connections_save_provider(
     store: State<'_, Store>,
@@ -42,7 +51,7 @@ pub(crate) async fn connections_save_provider(
     proxy: State<'_, ChatProxyRegistry>,
     client: State<'_, ApiClient>,
     provider: ProviderSaveInput,
-) -> Result<ProviderProfile, AppError> {
+) -> Result<SavedProvider, AppError> {
     let _model_transaction = activation.2.lock().await;
     let custom_models_explicit = provider.custom_models.is_some();
     let provider = ProviderProfile::from(provider);
@@ -89,9 +98,15 @@ pub(crate) async fn connections_save_provider(
             saved,
         )
     };
-    // 静默获取服务 /models 接口返回的可用模型，并用 models.dev(catalog.json)
-    // 精确匹配补充元数据（用户无感知；失败不打扰，保留已有数据）。
-    // 放到激活锁之外执行：HTTP 请求可能耗时数秒，不应阻塞其他激活/保存操作。
+    // Draft saves may succeed without models. Report this attempt without persisting
+    // transient errors or clearing a previously usable model catalog.
+    let mut model_sync = None;
+    let result = |status| -> Result<SavedProvider, AppError> {
+        Ok(SavedProvider {
+            provider: store.provider(&saved.id)?.redacted(),
+            model_sync: status,
+        })
+    };
     if needs_model_refresh {
         let sync_result = match client.current() {
             Ok(client) => {
@@ -99,13 +114,18 @@ pub(crate) async fn connections_save_provider(
             }
             Err(error) => Err(error),
         };
+        model_sync = Some(match &sync_result {
+            Ok(_) => "synced",
+            Err(AppError::EmptyModelList) => "empty",
+            Err(_) => "failed",
+        });
         match sync_result {
             Ok(synced) if was_active => {
                 let _guard = activation.0.lock().await;
                 // 刷新期间若用户已切到 OpenAI/其他服务，新 Provider 已是
                 // 普通草稿；保留缓存但绝不能重写当前 Codex 配置。
                 if !store.is_active_provider(&saved.id)? {
-                    return Ok(store.provider(&saved.id)?.redacted());
+                    return result(model_sync);
                 }
                 if !store.provider_source_matches(&saved.id, &saved_source)? {
                     return Err(AppError::StaleOperation);
@@ -131,7 +151,7 @@ pub(crate) async fn connections_save_provider(
                 // 刷新期间已切走时按未激活草稿处理：保留用户保存的数据，
                 // 后续真正激活时会重新获取模型并在无缓存时明确拒绝。
                 if !store.is_active_provider(&saved.id)? {
-                    return Ok(store.provider(&saved.id)?.redacted());
+                    return result(model_sync);
                 }
                 let Some(previous) = previous.as_ref() else {
                     return Err(error);
@@ -151,7 +171,7 @@ pub(crate) async fn connections_save_provider(
             Err(_) => {}
         }
     }
-    Ok(store.provider(&saved.id)?.redacted())
+    result(model_sync)
 }
 
 async fn rollback_active_save_after_model_failure(
@@ -267,10 +287,11 @@ pub(crate) async fn connections_delete_provider(
     activation: State<'_, ActivationLock>,
     proxy: State<'_, ChatProxyRegistry>,
     id: String,
+    confirmation: Option<crate::models::ConnectionConfirmation>,
 ) -> Result<(), AppError> {
     let _model_transaction = activation.2.lock().await;
     let _guard = activation.0.lock().await;
-    store.connections_delete_provider(&id)?;
+    store.delete_provider_checked(&id, confirmation.as_ref())?;
     proxy.stop(&id).await;
     Ok(())
 }
@@ -307,11 +328,7 @@ pub(crate) async fn connections_test_provider(
         status,
         endpoint,
         message: if ok {
-            if matches!(provider.api_type, ProviderApiType::Chat) {
-                "模型列表接口可以访问，本机转换代理可正常接入该服务。".into()
-            } else {
-                "模型列表接口可以访问，Codex 可直接从此服务读取模型。".into()
-            }
+            "模型列表接口可访问".into()
         } else {
             format!("连接测试未通过（HTTP {status}），请检查 API 地址、API Key 和服务状态。")
         },
@@ -337,13 +354,17 @@ pub(crate) async fn connections_list_models(
     provider.normalize_and_validate()?;
     require_api_key(&provider)?;
     // 抓取 `/models` 可用模型并保存（含 models.dev 精确匹配的元数据）。
-    let synced = sync_provider_models(
+    let synced = match sync_provider_models(
         &client.current()?,
         &store,
         &provider,
         was_active.then_some(&starting_revision),
     )
-    .await?;
+    .await
+    {
+        Err(AppError::EmptyModelList) => return Ok(Vec::new()),
+        other => other?,
+    };
     finish_provider_model_refresh(
         &store,
         &manager,
@@ -375,6 +396,7 @@ pub(crate) async fn connections_refresh_models(
         Some(&manager),
     )
     .await?
+    .map(|result| result.models)
     .ok_or_else(|| AppError::InvalidConfig("当前不是第三方 API 服务，无需刷新模型列表。".into()))
 }
 
@@ -396,8 +418,8 @@ pub(crate) async fn run_model_refresh(app: tauri::AppHandle) {
         )
         .await
         {
-            Ok(Some(_)) => {
-                let _ = app.emit("provider-models-refreshed", ());
+            Ok(Some(result)) => {
+                let _ = app.emit("provider-models-refreshed", result);
             }
             Ok(None) => {}
             Err(_) => tracing::warn!(operation = "background_model_refresh", outcome = "error"),
@@ -412,13 +434,22 @@ fn model_refresh_interval() -> tokio::time::Interval {
     interval
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveModelRefresh {
+    provider_id: String,
+    updated: bool,
+    #[serde(skip)]
+    models: Vec<String>,
+}
+
 async fn refresh_active_models(
     store: &Store,
     client: impl FnOnce() -> Result<reqwest::Client, AppError>,
     activation: &ActivationLock,
     proxy: &ChatProxyRegistry,
     manual: Option<&ConfigManager>,
-) -> Result<Option<Vec<String>>, AppError> {
+) -> Result<Option<ActiveModelRefresh>, AppError> {
     let (_, Some(provider)) = store.active_provider_and_home()? else {
         return Ok(None);
     };
@@ -434,6 +465,7 @@ async fn refresh_active_models(
     let starting_revision = ProviderSnapshotRevision::from_provider(&provider);
     let synced =
         sync_provider_models(&client()?, store, &provider, Some(&starting_revision)).await?;
+    let mut updated = true;
     if let Some(manager) = manual {
         finish_provider_model_refresh(
             store,
@@ -460,7 +492,7 @@ async fn refresh_active_models(
             ProviderApiType::Chat => proxy.base_url(),
         };
         match codex::refresh_background_model_files(store, &home, &current, &url, changed) {
-            Ok(codex::BackgroundModelRefresh::Unchanged) => return Ok(None),
+            Ok(codex::BackgroundModelRefresh::Unchanged) => updated = false,
             Ok(codex::BackgroundModelRefresh::Updated) => {}
             #[cfg(windows)]
             Ok(codex::BackgroundModelRefresh::Unconfirmed(error)) => return Err(error),
@@ -475,7 +507,11 @@ async fn refresh_active_models(
             Err(error) => return Err(error),
         }
     }
-    Ok(Some(synced.models))
+    Ok(Some(ActiveModelRefresh {
+        provider_id: provider.id,
+        updated,
+        models: synced.models,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the refresh transaction dependencies explicit.
@@ -775,11 +811,15 @@ pub(crate) async fn connections_activate(
     client: State<'_, ApiClient>,
     index: State<'_, SessionIndex>,
     id: String,
+    confirmation: Option<ConnectionConfirmation>,
 ) -> Result<RepairResult, AppError> {
     let activation_operation = activation.begin_operation();
     let _model_transaction = activation.2.lock().await;
     if !activation.is_current(activation_operation) {
         return Err(AppError::StaleOperation);
+    }
+    if let Some(check) = &confirmation {
+        store.check_activation(check, "provider", &id)?;
     }
     ensure_codex_stopped(&store)?;
     // 先在激活锁之外刷新模型，避免网络请求阻塞其他切换。激活属于高影响
@@ -802,6 +842,9 @@ pub(crate) async fn connections_activate(
         let _guard = activation.0.lock().await;
         if !activation.is_current(activation_operation) {
             return Err(AppError::StaleOperation);
+        }
+        if let Some(check) = &confirmation {
+            store.check_activation(check, "provider", &id)?;
         }
         ensure_codex_stopped(&store)?;
         let mut provider = store.provider(&id)?;
@@ -992,23 +1035,25 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(
-            refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
-                .await
-                .unwrap(),
-            Some(vec!["catalog-fixture".to_owned()])
-        );
+        let refreshed = refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(refreshed.updated);
+        assert_eq!(refreshed.models, ["catalog-fixture"]);
         assert!(home.join("model-catalogs/codex-tools.json").is_file());
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
             "# user configuration"
         );
         assert!(!home.join("auth.json").exists());
-        assert!(
-            refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
-                .await
-                .unwrap()
-                .is_none()
+        let unchanged = refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&unchanged).unwrap(),
+            serde_json::json!({ "providerId": "scheduled", "updated": false })
         );
         // Earlier versions refreshed the catalog but left a retired default on disk.
         let original = format!(
@@ -1021,7 +1066,8 @@ mod tests {
             refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
                 .await
                 .unwrap()
-                .is_some()
+                .unwrap()
+                .updated
         );
         let repaired = std::fs::read_to_string(&config).unwrap();
         assert_eq!(repaired, original.replace("'old'", "\"catalog-fixture\""));
@@ -1039,22 +1085,23 @@ mod tests {
         let manual = repaired.replace("\"catalog-fixture\"", "'my-own-choice'");
         std::fs::write(&config, &manual).unwrap();
         assert!(
-            refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
+            !refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
                 .await
                 .unwrap()
-                .is_none()
+                .unwrap()
+                .updated
         );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), manual);
         std::fs::write(&config, &repaired).unwrap();
         store
             .save_last_managed_model(Some("catalog-fixture".into()))
             .unwrap();
-        assert_eq!(
-            refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
-                .await
-                .unwrap(),
-            Some(vec!["replacement".into()])
-        );
+        let refreshed = refresh_active_models(&store, || Ok(http.clone()), &lock, &proxy, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(refreshed.updated);
+        assert_eq!(refreshed.models, ["replacement"]);
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
             repaired.replace("\"catalog-fixture\"", "\"replacement\"")
@@ -1755,7 +1802,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .models;
             assert_eq!(models, ["new-alpha", "new-zeta"]);
             let reopened = Store::open(temp.path().join("data")).unwrap();
             let refreshed = reopened.provider(&saved.id).unwrap();

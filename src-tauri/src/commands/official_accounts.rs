@@ -463,7 +463,10 @@ async fn fetch_official_quota(
                 snapshot.last_attempt_at = Some(now);
                 snapshot.status = match error {
                     AppError::InvalidConfig(_) => QuotaStatus::Unauthorized,
-                    AppError::StaleOperation | AppError::Internal(_) => QuotaStatus::Error,
+                    AppError::ConnectionChanged
+                    | AppError::EmptyModelList
+                    | AppError::StaleOperation
+                    | AppError::Internal(_) => QuotaStatus::Error,
                 };
                 snapshot.error = Some(error.to_string());
                 snapshot.error_code = None;
@@ -652,12 +655,10 @@ pub(crate) async fn connections_consume_reset_credit(
         match refresh_official_quota(&store, &center, &client, &activation, &account_id).await {
             Ok(quota) if quota.status == QuotaStatus::Success => Some(quota),
             Ok(quota) => {
-                refresh_errors.push(
-                    quota
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "额度刷新未成功。".into()),
-                );
+                refresh_errors.push(format!(
+                    "额度刷新失败：{}",
+                    quota.error.as_deref().unwrap_or("未返回可用额度")
+                ));
                 Some(quota)
             }
             Err(error) => {
@@ -683,6 +684,11 @@ async fn submit_verified_credit(
     >,
 ) -> Result<ResetCreditConsumeOutcome, ResetCreditError> {
     let before = before.map_err(|error| ResetCreditError::NotSubmitted(error.message))?;
+    if before.account_id != account_id {
+        return Err(ResetCreditError::NotSubmitted(
+            "重置卡所属账号已变化，请刷新后重试。".into(),
+        ));
+    }
     let credit = before
         .credits
         .iter()
@@ -690,9 +696,12 @@ async fn submit_verified_credit(
         .ok_or_else(|| {
             AppError::InvalidConfig("重置卡不存在、已不属于该账号，或详情尚未完整提供该卡。".into())
         })?;
+    if credit.status.as_deref() == Some("redeemed") {
+        return Ok(ResetCreditConsumeOutcome::AlreadyRedeemed);
+    }
     if !credit_is_usable(credit, chrono::Utc::now().timestamp()) {
         return Err(ResetCreditError::NotSubmitted(
-            "该重置卡已过期、正在使用、已使用或状态未知，不能再次提交。".into(),
+            "该重置卡已过期、正在使用或状态未知，不能再次提交。".into(),
         ));
     }
     // Mark before awaiting the POST so cancellation also leaves an uncertain operation locked.
@@ -859,7 +868,13 @@ pub(crate) async fn connections_login_poll(
     activation: State<'_, ActivationLock>,
     operation_id: String,
 ) -> Result<OpenAiDevicePoll, AppError> {
-    match center.poll_openai(&operation_id).await? {
+    let poll = match center.poll_openai(&operation_id).await {
+        // Temporary transport and throttling errors can be retried. An invalid
+        // authorization response needs a new device code, never another exchange.
+        Err(AppError::InvalidConfig(message)) => return Ok(OpenAiDevicePoll::Failed { message }),
+        other => other?,
+    };
+    match poll {
         DevicePollResult::Pending => Ok(OpenAiDevicePoll::Pending),
         DevicePollResult::Expired => Ok(OpenAiDevicePoll::Expired),
         DevicePollResult::Complete(account) => {
@@ -929,9 +944,13 @@ pub(crate) async fn connections_activate_account(
     proxy: State<'_, ChatProxyRegistry>,
     index: State<'_, SessionIndex>,
     id: String,
+    confirmation: Option<ConnectionConfirmation>,
 ) -> Result<RepairResult, AppError> {
     let activation_operation = activation.begin_operation();
     let _guard = activation.0.lock().await;
+    if let Some(check) = confirmation {
+        store.check_activation(&check, "account", &id)?;
+    }
     let home = codex::home(&store.codex_home_setting()?);
     activate_resolved_official_account(
         &store,
@@ -977,8 +996,7 @@ pub(crate) async fn connections_activate_official(
             });
         (state.codex.home.clone(), id)
     })?;
-    let id =
-        id.ok_or_else(|| AppError::InvalidConfig("请先在“账号与服务”中登录 OpenAI。".into()))?;
+    let id = id.ok_or_else(|| AppError::InvalidConfig("请先在“连接”中登录 OpenAI。".into()))?;
     let home = codex::home(&home_setting);
     activate_resolved_official_account(
         &store,
@@ -1010,17 +1028,19 @@ pub(crate) async fn connections_delete_accounts(
     store: State<'_, Store>,
     activation: State<'_, ActivationLock>,
     ids: Vec<String>,
+    confirmation: Option<crate::models::ConnectionConfirmation>,
 ) -> Result<(), AppError> {
-    connections_delete_accounts_in_store(&store, &activation, ids).await
+    connections_delete_accounts_in_store(&store, &activation, ids, confirmation).await
 }
 
 async fn connections_delete_accounts_in_store(
     store: &Store,
     activation: &ActivationLock,
     ids: Vec<String>,
+    confirmation: Option<crate::models::ConnectionConfirmation>,
 ) -> Result<(), AppError> {
     let _guard = activation.0.lock().await;
-    store.delete_official_accounts(ids)
+    store.delete_accounts_checked(ids, confirmation.as_ref())
 }
 
 #[tauri::command]
@@ -1054,6 +1074,16 @@ mod tests {
                     .unwrap(),
             ],
         };
+        let mut used = details();
+        used.credits[0].status = Some("redeemed".into());
+        let already_used =
+            submit_verified_credit(&operations, "account", "card", Ok(used), async {
+                panic!("an already redeemed credit must not send a POST")
+            })
+            .await
+            .unwrap();
+        assert_eq!(already_used, ResetCreditConsumeOutcome::AlreadyRedeemed);
+        assert!(!operations.is_unknown("account", "card").await);
         let first = submit_verified_credit(
             &operations,
             "account",
@@ -1470,6 +1500,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipc_delete_rejects_changed_identity_active_account_and_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        let selected = store
+            .save_official_account(&account("selected", "work"))
+            .unwrap();
+        let other = store
+            .save_official_account(&account("other", "backup"))
+            .unwrap();
+        let identity = |a: &StoredOfficialAccount| ConnectionIdentity {
+            kind: "account".into(),
+            id: a.id.clone(),
+            name: a.name.clone(),
+            account_id: Some(a.account_id.clone()),
+            base_url: None,
+            email: Some(a.email.clone()),
+            remark: Some(a.remark.clone()),
+        };
+        let confirm = || ConnectionConfirmation {
+            targets: vec![identity(&selected)],
+            active: Some(identity(&other)),
+        };
+        let activation = ActivationLock::default();
+        let ids = vec![selected.id.clone()];
+        assert!(
+            store
+                .delete_accounts_checked(ids.clone(), Some(&confirm()))
+                .is_err()
+        );
+        store
+            .connections_activate_official_account(&other.id)
+            .unwrap();
+        let mut stale = confirm();
+        stale.targets[0].remark = Some("renamed".into());
+        assert!(
+            store
+                .delete_accounts_checked(ids.clone(), Some(&stale))
+                .is_err()
+        );
+        let error = store
+            .check_activation(&stale, "account", &selected.id)
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "stale_operation"
+        );
+        assert!(
+            store
+                .delete_accounts_checked(vec![other.id.clone()], Some(&confirm()))
+                .is_err()
+        );
+        assert!(store.official_account(&selected.id).is_ok());
+        connections_delete_accounts_in_store(&store, &activation, ids, Some(confirm()))
+            .await
+            .unwrap();
+        assert!(store.official_account(&selected.id).is_err());
+        assert!(store.official_account(&other.id).is_ok());
+    }
+    #[tokio::test]
     async fn batch_delete_command_uses_activation_lock_and_store_batch_delete() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("data")).unwrap();
@@ -1484,14 +1573,20 @@ mod tests {
             &store,
             &activation,
             vec![first.id.clone(), first.id.clone()],
+            None,
         )
         .await
         .unwrap();
         assert!(store.official_account(&first.id).is_err());
         assert!(
-            connections_delete_accounts_in_store(&store, &activation, vec![active.id.clone()],)
-                .await
-                .is_err()
+            connections_delete_accounts_in_store(
+                &store,
+                &activation,
+                vec![active.id.clone()],
+                None,
+            )
+            .await
+            .is_err()
         );
         assert!(store.official_account(&active.id).is_ok());
     }
@@ -1657,6 +1752,7 @@ mod tests {
         let partial = partial.unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(calls, 2);
+        crate::ipc_fixture::assert_keys(&partial, "partialKeys");
         assert_eq!(partial.retry_from, 1);
         assert!(partial.message.contains("第 2 项导入失败，前 1 项已保存"));
         assert!(!partial.message.contains("rt-"));
@@ -1890,6 +1986,92 @@ mod tests {
             );
         }
         assert!(store.snapshot().unwrap().official_accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ipc_import_matches_shared_cases_without_network_or_active_files() {
+        for case in crate::ipc_fixture::cases()["imports"].as_array().unwrap() {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Store::open(temp.path().join("data")).unwrap();
+            let home = temp.path().join("home");
+            store
+                .update(|state| {
+                    state.codex.home = home.display().to_string();
+                    Ok(())
+                })
+                .unwrap();
+            let input = &case["input"];
+            // Never let a regression in duplicate checking send fixture tokens.
+            if case["noExchange"] == true {
+                let rows =
+                    proxy_import::parse_proxy_credentials(input["content"].as_str().unwrap())
+                        .unwrap();
+                let result = import_credential_rows(&store, rows, None, |_, _| async {
+                    panic!("unexpected credential exchange")
+                })
+                .await;
+                assert!(result.unwrap_err().to_string().contains("重复"));
+                assert!(store.snapshot().unwrap().official_accounts.is_empty());
+                continue;
+            }
+            if let Ok(rows) =
+                proxy_import::parse_proxy_credentials(input["content"].as_str().unwrap())
+            {
+                assert!(
+                    rows.iter().all(|row| row.access_token.is_some()),
+                    "exchange cases must use an injected exchange"
+                );
+            }
+            let name = input["name"]
+                .as_str()
+                .map(|s| (s, input["nameOffset"].as_u64().unwrap_or_default() as u32));
+            let result = connections_import_cookie_in_store(
+                &store,
+                &AuthCenter::default(),
+                &ActivationLock::default(),
+                name,
+                input["accountId"].as_str().map(str::to_owned),
+                input["content"].as_str().unwrap().into(),
+            )
+            .await;
+            let snapshot = store.snapshot().unwrap();
+            assert!(snapshot.active.account_id.is_none());
+            assert!(!home.join("auth.json").exists());
+            assert!(!home.join("config.toml").exists());
+            if case["error"] == true {
+                assert!(result.is_err(), "{}", case["id"]);
+                assert!(snapshot.official_accounts.is_empty());
+                continue;
+            }
+            let result = result.unwrap();
+            crate::ipc_fixture::assert_keys(&result, "importKeys");
+            assert_eq!(result.saved_count, case["names"].as_array().unwrap().len());
+            let stored = case["storedCount"]
+                .as_u64()
+                .map(|value| value as usize)
+                .unwrap_or(result.saved_count);
+            assert_eq!(snapshot.official_accounts.len(), stored);
+            assert_eq!(
+                result
+                    .accounts
+                    .iter()
+                    .map(|a| &a.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                stored
+            );
+            assert!(result.partial.is_none());
+            assert_eq!(case["formats"], serde_json::json!(result.detected_formats));
+            let names: Vec<_> = result.accounts.iter().map(|a| &a.name).collect();
+            let ids: Vec<_> = result.accounts.iter().map(|a| &a.account_id).collect();
+            assert_eq!(case["names"], serde_json::json!(names));
+            assert_eq!(case["ids"], serde_json::json!(ids));
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("at-fixture-")
+            );
+        }
     }
 
     #[tokio::test]

@@ -77,6 +77,25 @@ describe("价格规则来源", () => {
     })
   })
 
+  it("同名服务在选择器、规则列表和删除确认中使用同一可区分标识", () => {
+    const duplicate = providers.map((provider) => ({
+      ...provider,
+      name: "中转",
+    }))
+    const labels = pricingSourceOptions(duplicate)
+      .slice(1)
+      .map((item) => item.label)
+    expect(labels).toEqual([
+      "中转 · relay-a",
+      "中转 · relay-disabled（已停用）",
+    ])
+    expect(
+      duplicate.map((p) =>
+        pricingSourceLabel(rule({ providerId: p.id }), duplicate)
+      )
+    ).toEqual(labels)
+  })
+
   it("未选择来源时不会产生有效范围", () => {
     expect(pricingSourceFromValue("")).toBeUndefined()
     expect(pricingScopeForSource(undefined)).toBeUndefined()
@@ -157,7 +176,7 @@ describe("价格规则来源", () => {
           outputUsdPerMillion: "3",
         })
       )
-    ).toBe("输入 $1 · 缓存读取 $0.1 · 缓存写入 $1.2 · 输出 $3 / 1M")
+    ).toBe("输入 $1 · 缓存读取 $0.1 · 缓存写入 $1.2 · 输出 $3 / 1M Token")
     expect(pricingSummary(rule({ billingMode: "unpriced" }))).toBe("不计价")
     expect(pricingSummary(rule({ billingMode: "subscription" }))).toBe(
       "旧版订阅规则（将按不计价迁移）"
