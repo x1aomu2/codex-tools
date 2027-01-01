@@ -757,6 +757,15 @@ describe("会话操作", () => {
   })
 
   it("混合通知优先合并为目录刷新", async () => {
+    const initial = callMock.getMockImplementation()!
+    let releaseList!: () => void
+    const pending = new Promise<void>((resolve) => {
+      releaseList = resolve
+    })
+    callMock.mockImplementation(async (command, args) => {
+      if (command === "sessions_list" && args.refresh) await pending
+      return initial(command, args)
+    })
     mount()
     await screen.findByText(sync.message)
     act(() => {
@@ -765,8 +774,19 @@ describe("会话操作", () => {
       notify({ payload: { kind: "connection" } })
     })
     await waitFor(() => expect(commands("sessions_list")).toHaveLength(2))
+    expect(commands("sessions_list")[1]?.[1].refresh).toBe(true)
+    // Status depends on the refreshed IDs, not on when the list request starts.
+    expect(commands("sessions_sync_status")).toHaveLength(1)
+    sessions = sessions.slice(1)
+    await act(async () => releaseList())
+    await waitFor(() =>
+      expect(commands("sessions_sync_status")).toHaveLength(2)
+    )
+    expect(commands("sessions_sync_status")[1]?.[1].threadIds).toEqual([
+      "thread-1",
+    ])
+    expect(commands("sessions_list")).toHaveLength(2)
     expect(commands("sessions_scan")).toHaveLength(2)
-    expect(commands("sessions_sync_status")).toHaveLength(2)
   })
 
   it("操作失败后仅核对状态，使结果不确定的会话不可重复操作", async () => {
