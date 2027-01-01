@@ -5562,6 +5562,7 @@ mod tests {
     fn inherited_migration_pipes_do_not_hold_readers_after_cli_exit() {
         const FIXTURE: &str = "CODEX_TOOLS_PIPE_FIXTURE";
         const SIGNALS: &str = "CODEX_TOOLS_PIPE_SIGNALS";
+        const STARTUP_LIMIT: Duration = Duration::from_secs(20);
         let signal = |name: &str| {
             PathBuf::from(std::env::var_os(SIGNALS).expect("fixture signals")).join(name)
         };
@@ -5580,16 +5581,34 @@ mod tests {
                 } else {
                     "holder"
                 };
-                drop(fixture(holder).spawn().unwrap());
+                // A successful spawn does not mean the new test harness has
+                // started. If we exit first, even its initial banner can hit
+                // a closed pipe before the helper ever runs its probe.
+                let mut helper = fixture(holder).spawn().unwrap();
+                let deadline = Instant::now() + STARTUP_LIMIT;
+                while !signal("ready").is_file() {
+                    if let Some(status) = helper.try_wait().unwrap() {
+                        panic!("pipe helper exited during startup: {status}");
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = helper.kill();
+                        let _ = helper.wait();
+                        panic!("pipe helper did not start");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(helper); // The helper must outlive the simulated CLI.
                 return;
             }
             Ok("silent") => {
+                fs::write(signal("ready"), b"").unwrap();
                 // The first write after cancellation must already see closed
                 // readers. Repeated writes could mask a stuck blocking read.
                 let end = Instant::now() + Duration::from_secs(12);
                 while !signal("probe").exists() && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                assert!(signal("probe").is_file(), "no pipe probe requested");
                 let out = std::io::stdout().write_all(b".\n");
                 let err = std::io::stderr().write_all(b".\n");
                 if out.is_err() && err.is_err() {
@@ -5599,6 +5618,7 @@ mod tests {
                 return;
             }
             Ok("holder") => {
+                fs::write(signal("ready"), b"").unwrap();
                 let end = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < end && !signal("release").exists() {
                     std::thread::sleep(Duration::from_millis(50));
@@ -5624,7 +5644,10 @@ mod tests {
             // working directory stays locked even after it has signalled completion.
             // Only pass absolute marker paths, never enter the disposable directory.
             command.env(SIGNALS, temp.path().canonicalize().unwrap());
-            let result = migration_output(command, Duration::from_secs(8), 4096);
+            // Allow for fixture startup separately. The post-exit pipe
+            // deadline inside migration_output is still two seconds.
+            let result = migration_output(command, STARTUP_LIMIT + Duration::from_secs(8), 4096);
+            let ready = temp.path().join("ready").is_file();
             fs::write(temp.path().join("probe"), b"").unwrap();
             let until = Instant::now() + Duration::from_secs(2);
             while !temp.path().join("done").exists() && Instant::now() < until {
@@ -5634,9 +5657,11 @@ mod tests {
             let complete = temp.path().join("done").is_file();
             let closed = temp.path().join("closed").is_file();
             temp.close().expect("remove migration pipe fixture signals");
+            assert!(ready, "helper did not start, silent={silent}: {result:?}");
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("输出管道仍被占用"), "{error}");
             assert!(complete, "helper did not finish, silent={silent}");
-            assert!(result.unwrap_err().to_string().contains("管道"));
-            assert!(closed, "silent={silent}");
+            assert!(closed, "read ends still open, silent={silent}");
         }
     }
 
