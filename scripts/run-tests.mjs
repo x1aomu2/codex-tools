@@ -32,6 +32,7 @@ const filters = [
   "auth_center::tests::classifies_device_poll_states",
   "commands::official_accounts::tests::ipc_import",
   "commands::official_accounts::tests::ipc_delete",
+  "local_usage::tests::combined_quota_refresh_keeps_the_refresh_lock_until_estimation_reads",
   "local_usage::tests::pricing_rule_rejects_stale",
   "model_unlock::tests::model_state_never_claims_success",
 ].filter((name) => process.platform === "win32" || !name.includes("::windows_"))

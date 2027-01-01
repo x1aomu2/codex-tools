@@ -4705,50 +4705,48 @@ mod tests {
     fn combined_quota_refresh_keeps_the_refresh_lock_until_estimation_reads() {
         let (temp, ledger) = estimate_test_ledger();
         let home = temp.path().join("codex");
-        let (estimate_entered_tx, estimate_entered_rx) = mpsc::channel();
-        let (allow_estimate_tx, allow_estimate_rx) = mpsc::channel();
-        let (second_refresh_done_tx, second_refresh_done_rx) = mpsc::channel();
-
-        let estimate_ledger = ledger.clone();
-        let estimate_home = home.clone();
-        let estimate = thread::spawn(move || {
-            estimate_ledger.refresh_and_estimate_account_quota_with_after_refresh(
-                &estimate_home,
-                1_000,
-                "canonical-account",
-                &[(18_000, 2_000, 25.0)],
-                1_000,
-                || {
-                    estimate_entered_tx.send(()).unwrap();
-                    allow_estimate_rx.recv().unwrap();
-                },
-            )
+        // Check lock ownership at the scan/read boundary, independently of
+        // SQLite speed. Always join the writer before removing its database.
+        thread::scope(|scope| {
+            let (start_tx, start_rx) = mpsc::channel();
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let other = ledger.clone();
+            let home = &home;
+            let second_refresh = scope.spawn(move || {
+                start_rx.recv().unwrap();
+                let locked = matches!(
+                    other.refresh_lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                locked_tx.send(locked).unwrap();
+                let result = other.refresh(home, 1_001);
+                let _ = done_tx.send(());
+                result
+            });
+            ledger
+                .refresh_and_estimate_account_quota_with_after_refresh(
+                    home,
+                    1_000,
+                    "canonical-account",
+                    &[(18_000, 2_000, 25.0)],
+                    1_000,
+                    move || {
+                        start_tx.send(()).unwrap();
+                        assert!(
+                            locked_rx.recv().unwrap(),
+                            "quota refresh lock released early"
+                        );
+                        assert!(matches!(
+                            done_rx.recv_timeout(Duration::from_millis(100)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ));
+                    },
+                )
+                .unwrap();
+            second_refresh.join().unwrap().unwrap();
         });
-        estimate_entered_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-
-        let refresh_ledger = ledger.clone();
-        let refresh_home = home.clone();
-        let second_refresh = thread::spawn(move || {
-            let result = refresh_ledger.refresh(&refresh_home, 1_001);
-            second_refresh_done_tx.send(result).unwrap();
-        });
-        assert!(
-            second_refresh_done_rx
-                .recv_timeout(Duration::from_millis(100))
-                .is_err()
-        );
-
-        allow_estimate_tx.send(()).unwrap();
-        assert!(estimate.join().unwrap().is_ok());
-        assert!(
-            second_refresh_done_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap()
-                .is_ok()
-        );
-        second_refresh.join().unwrap();
+        temp.close().expect("remove quota estimate database");
     }
 
     fn set_estimate_metadata(ledger: &UsageLedger, collection_epoch: i64, warning_count: usize) {
